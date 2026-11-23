@@ -63,7 +63,7 @@ public class P2pStreamingExchangeTest {
   private static final FuturesContract BTC = new FuturesContract("BTC/USDC/PERP");
   private static final FuturesContract ETH = new FuturesContract("ETH/USDC/PERP");
 
-  @Test public void immutableExactMembershipUsesCompleteUnionNotHardcodedMajors() {
+  @Test public void immutableExactMembershipUsesCompleteUnionNotHardcodedMajors() throws Throwable {
     ProductSubscription.ProductSubscriptionBuilder books = ProductSubscription.create();
     ProductSubscription.ProductSubscriptionBuilder tickers = ProductSubscription.create();
     Set<String> expected = new HashSet<>();
@@ -73,7 +73,7 @@ public class P2pStreamingExchangeTest {
       tickers.addTicker(instrument);
       expected.add("COIN" + i);
     }
-    P2pHyperliquidStreamingExchange.Membership membership = P2pHyperliquidStreamingExchange.membership(books.build(), tickers.build());
+    P2pHyperliquidStreamingExchange.Membership membership = P2pHyperliquidStreamingExchange.membership(null, books.build(), tickers.build());
     assertEquals(expected, membership.coins);
     assertEquals(50, membership.instruments.size());
     assertThrows(UnsupportedOperationException.class, () -> membership.coins.add("EXTRA"));
@@ -81,7 +81,7 @@ public class P2pStreamingExchangeTest {
   }
 
   @Test public void privateEmptySpotDatedAndOversizedSubscriptionsAreRejected() {
-    assertThrows(IllegalArgumentException.class, () -> P2pHyperliquidStreamingExchange.membership());
+    assertThrows(IllegalArgumentException.class, () -> P2pHyperliquidStreamingExchange.membership(null));
     for (ProductSubscription invalid : new ProductSubscription[] {
         ProductSubscription.create().build(),
         ProductSubscription.create().addOrderbook(CurrencyPair.BTC_USD).build(),
@@ -89,11 +89,11 @@ public class P2pStreamingExchangeTest {
         ProductSubscription.create().addOrderbook(BTC).addOrders(BTC).build(),
         ProductSubscription.create().addOrderbook(BTC).addUserTrades(BTC).build(),
         ProductSubscription.create().addOrderbook(BTC).addFundingRates(BTC).build()}) {
-      assertThrows(IllegalArgumentException.class, () -> P2pHyperliquidStreamingExchange.membership(invalid));
+      assertThrows(IllegalArgumentException.class, () -> P2pHyperliquidStreamingExchange.membership(null, invalid));
     }
     ProductSubscription.ProductSubscriptionBuilder tooMany = ProductSubscription.create();
     for (int i = 0; i < 513; i++) tooMany.addOrderbook(new FuturesContract("C" + i + "/USDC/PERP"));
-    assertThrows(IllegalArgumentException.class, () -> P2pHyperliquidStreamingExchange.membership(tooMany.build()));
+    assertThrows(IllegalArgumentException.class, () -> P2pHyperliquidStreamingExchange.membership(null, tooMany.build()));
   }
 
   @Test public void credentialsAndPrivateServiceAccessAreRejectedBeforeInitialization() {

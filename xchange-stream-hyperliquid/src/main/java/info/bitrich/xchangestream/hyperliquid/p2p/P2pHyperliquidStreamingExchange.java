@@ -7,6 +7,7 @@ import info.bitrich.xchangestream.core.StreamingMarketDataService;
 import info.bitrich.xchangestream.core.StreamingTradeService;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Observable;
+import io.reactivex.rxjava3.functions.Function;
 import java.net.URI;
 import java.util.Collection;
 import java.util.Collections;
@@ -15,9 +16,12 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import org.knowm.xchange.ExchangeSpecification;
+import org.knowm.xchange.client.ExchangeRestProxyBuilder;
 import org.knowm.xchange.derivative.FuturesContract;
 import org.knowm.xchange.hyperliquid.HyperliquidAdapters;
 import org.knowm.xchange.hyperliquid.HyperliquidExchange;
+import org.knowm.xchange.hyperliquid.HyperliquidInfo;
+import org.knowm.xchange.hyperliquid.service.HyperliquidMetadataLoader;
 import org.knowm.xchange.instrument.Instrument;
 
 /** Explicit public-only sibling. The native REST/private exchange and its routing are unchanged. */
@@ -61,7 +65,27 @@ public class P2pHyperliquidStreamingExchange extends HyperliquidExchange impleme
     return Completable.defer(() -> {
       synchronized (this) {
         rejectCredentials(exchangeSpecification);
-        Membership membership = membership(subscriptions);
+        if (marketData == null) throw new IllegalStateException("Apply specification first");
+        Object dex = exchangeSpecification.getExchangeSpecificParametersItem("dex");
+        if (dex != null && !(dex instanceof String)) {
+          throw new IllegalArgumentException("Hyperliquid dex must be a string or null");
+        }
+        Function<Instrument, String> coinResolver = null;
+        if (service != null) {
+          // Published identities are sufficient for joins/retries; never reload metadata here.
+          coinResolver = instrument -> {
+            String coin = instruments.get(instrument);
+            if (coin == null) coin = tradeInstruments.get(instrument);
+            if (coin == null) throw new IllegalArgumentException("P2P membership is immutable");
+            return coin;
+          };
+        } else if (dex != null && !((String) dex).isEmpty()) {
+          HyperliquidMetadataLoader metadataLoader = new HyperliquidMetadataLoader(
+              ExchangeRestProxyBuilder.forInterface(HyperliquidInfo.class, exchangeSpecification).build(),
+              (String) dex);
+          coinResolver = instrument -> HyperliquidAdapters.adaptInstrumentToCoin(instrument, metadataLoader);
+        }
+        Membership membership = membership(coinResolver, subscriptions);
         if (service != null) {
           if (!instruments.equals(membership.instruments) || !tradeInstruments.equals(membership.trades)) {
             return Completable.error(new IllegalArgumentException("P2P membership is immutable"));
@@ -84,7 +108,6 @@ public class P2pHyperliquidStreamingExchange extends HyperliquidExchange impleme
           }
           return service.awaitLive();
         }
-        if (marketData == null) throw new IllegalStateException("Apply specification first");
         URI websocket = requiredUri(P2P_WS_URI);
         P2pSnapshotClient client = membership.coins.isEmpty() ? null
             : new P2pSnapshotClient(requiredUri(P2P_SNAPSHOT_URI), redirectOrigins(), new P2pWireCodec());
@@ -216,7 +239,8 @@ public class P2pHyperliquidStreamingExchange extends HyperliquidExchange impleme
   }
   private static boolean nonempty(String value) { return value != null && !value.trim().isEmpty(); }
 
-  static Membership membership(ProductSubscription... subscriptions) {
+  static Membership membership(Function<Instrument, String> coinResolver,
+      ProductSubscription... subscriptions) throws Throwable {
     if (subscriptions == null || subscriptions.length == 0) throw new IllegalArgumentException("Missing products");
     Map<Instrument, String> instruments = new LinkedHashMap<>();
     Set<String> coins = new java.util.TreeSet<>();
@@ -229,12 +253,12 @@ public class P2pHyperliquidStreamingExchange extends HyperliquidExchange impleme
       Set<Instrument> union = new LinkedHashSet<>(subscription.getOrderBook());
       union.addAll(subscription.getTicker());
       for (Instrument instrument : union) {
-        String coin = supportedCoin(instrument);
+        String coin = supportedCoin(instrument, coinResolver);
         instruments.put(instrument, coin);
         coins.add(coin);
       }
       for (Instrument instrument : subscription.getTrades()) {
-        String coin = supportedCoin(instrument);
+        String coin = supportedCoin(instrument, coinResolver);
         trades.put(instrument, coin);
         tradeCoins.add(coin);
       }
@@ -245,11 +269,16 @@ public class P2pHyperliquidStreamingExchange extends HyperliquidExchange impleme
     return new Membership(instruments, coins, trades, tradeCoins);
   }
 
-  private static String supportedCoin(Instrument instrument) {
+  private static String supportedCoin(Instrument instrument,
+      Function<Instrument, String> coinResolver) throws Throwable {
     if (!(instrument instanceof FuturesContract) || !((FuturesContract) instrument).isPerpetual()) {
       throw new IllegalArgumentException("P2P requires supported perpetual instruments");
     }
-    String coin = HyperliquidAdapters.adaptInstrumentToCoin(instrument);
+    String coin = coinResolver == null ? HyperliquidAdapters.adaptInstrumentToCoin(instrument)
+        : coinResolver.apply(instrument);
+    if (coinResolver == null && coin != null && coin.contains(":")) {
+      throw new IllegalArgumentException("Native P2P rejects qualified instruments");
+    }
     if (coin == null || coin.isEmpty() || coin.contains(",") || coin.length() > 255) {
       throw new IllegalArgumentException("Invalid instrument mapping");
     }

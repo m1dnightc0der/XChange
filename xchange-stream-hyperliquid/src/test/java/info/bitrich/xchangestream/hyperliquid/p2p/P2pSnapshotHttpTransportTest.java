@@ -477,7 +477,7 @@ public class P2pSnapshotHttpTransportTest {
     }
   }
 
-  private static final class Request {
+  static final class Request {
     final String method;
     final String target;
     final String accept;
@@ -491,7 +491,7 @@ public class P2pSnapshotHttpTransportTest {
     }
   }
 
-  private static final class LoopbackServer implements AutoCloseable {
+  static final class LoopbackServer implements AutoCloseable {
     final BlockingQueue<Request> requests = new LinkedBlockingQueue<>();
     final AtomicReference<Throwable> handlerFailure = new AtomicReference<>();
     final HttpServer server;

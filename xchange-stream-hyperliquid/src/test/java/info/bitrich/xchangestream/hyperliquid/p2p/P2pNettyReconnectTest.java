@@ -763,7 +763,7 @@ public class P2pNettyReconnectTest {
     assertTrue("Timed out waiting for " + description, condition.getAsBoolean());
   }
 
-  private static final class LoopbackPeer implements AutoCloseable {
+  static final class LoopbackPeer implements AutoCloseable {
     final NioEventLoopGroup group = new NioEventLoopGroup(1,
         new DefaultThreadFactory("p2p-reconnect-test-peer", true));
     final ChannelGroup channels = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
@@ -841,7 +841,7 @@ public class P2pNettyReconnectTest {
     }
   }
 
-  private static final class Session {
+  static final class Session {
     final Channel channel;
     final BlockingQueue<JsonNode> incoming = new LinkedBlockingQueue<>();
     final List<JsonNode> commands = new CopyOnWriteArrayList<>();

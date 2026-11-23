@@ -13,6 +13,7 @@ import org.knowm.xchange.hyperliquid.dto.trade.Order;
 import org.knowm.xchange.hyperliquid.dto.trade.HyperliquidTradeParams.OrderKind;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.*;
 
 /**
@@ -20,12 +21,8 @@ import java.util.*;
  */
 public class HyperliquidTradeServiceRaw extends HyperliquidBaseService {
 
-    // Shared metadata loader for coin name to asset index mapping
-    private final HyperliquidMetadataLoader metadataLoader;
-
     public HyperliquidTradeServiceRaw(HyperliquidExchange exchange) {
         super(exchange);
-        this.metadataLoader = new HyperliquidMetadataLoader(hyperliquidInfo);
     }
 
     /**
@@ -37,7 +34,7 @@ public class HyperliquidTradeServiceRaw extends HyperliquidBaseService {
             Map<String, Object> requestBody = new LinkedHashMap<>();
             requestBody.put("type", "frontendOpenOrders");
             requestBody.put("user", (exchange.getExchangeSpecification().getExchangeSpecificParameters().get("vault")!=null ? exchange.getExchangeSpecification().getExchangeSpecificParameters().get("vault") : exchange.getExchangeSpecification().getExchangeSpecificParameters().get("wallet")));
-            requestBody.put("dex", ""); // Default perp dex
+            requestBody.put("dex", metadataLoader.getDex());
 
             return hyperliquidInfo.getOpenOrders(
                     "application/json",
@@ -105,14 +102,17 @@ public class HyperliquidTradeServiceRaw extends HyperliquidBaseService {
                         requestBody
                 );
 
+                if (!(rawResponse instanceof List)) {
+                    throw new IOException("Invalid Hyperliquid fill history response");
+                }
                 // Convert the raw response to List<Fill> using Jackson
                 com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
                 return mapper.convertValue(
                         rawResponse,
                         mapper.getTypeFactory().constructCollectionType(List.class, org.knowm.xchange.hyperliquid.dto.trade.Fill.class)
                 );
-            }   catch (Exception e) {
-                return new ArrayList<Fill>();
+            } catch (IllegalArgumentException failure) {
+                throw new IOException("Invalid Hyperliquid fill history payload", failure);
             }
         } else {
             throw new ExchangeException("No wallet provided in exchangeSpecificParameters");
@@ -187,8 +187,13 @@ public class HyperliquidTradeServiceRaw extends HyperliquidBaseService {
     public Object getUserStateRaw() throws IOException {
         Map<String, Object> requestBody = new LinkedHashMap<>();
         requestBody.put("type", "clearinghouseState");
-        requestBody.put("user", getUserAddress());
-        requestBody.put("dex", ""); // Default perp dex
+        requestBody.put("user", exchange.getExchangeSpecification().getExchangeSpecificParametersItem("vault") != null
+                ? exchange.getExchangeSpecification().getExchangeSpecificParametersItem("vault")
+                : exchange.getExchangeSpecification().getExchangeSpecificParametersItem("wallet"));
+        if (requestBody.get("user") == null) {
+            throw new IllegalStateException("Wallet address not configured");
+        }
+        requestBody.put("dex", metadataLoader.getDex());
 
         return hyperliquidInfo.getUserState(
                 "application/json",
@@ -226,6 +231,7 @@ public class HyperliquidTradeServiceRaw extends HyperliquidBaseService {
         Map<String, Object> requestBody = new LinkedHashMap<>();
         requestBody.put("type", "clearinghouseState");
         requestBody.put("user", userAddress);
+        requestBody.put("dex", metadataLoader.getDex());
 
         return hyperliquidInfo.getClearinghouseState("application/json", requestBody);
     }
@@ -240,6 +246,30 @@ public class HyperliquidTradeServiceRaw extends HyperliquidBaseService {
     public org.knowm.xchange.hyperliquid.dto.trade.PlaceOrderResponse placeOrderRaw(String name, boolean isBuy, double sz, double limitPx,
                                 Map<String, Object> orderType, boolean reduceOnly,
                                 Cloid cloid, Map<String, Object> builder) throws IOException {
+        return placeOrderRaw(name, isBuy, BigDecimal.valueOf(sz), BigDecimal.valueOf(limitPx),
+                orderType, reduceOnly, cloid, builder);
+    }
+
+    /** Preserve original decimals through metadata validation and signing. */
+    public org.knowm.xchange.hyperliquid.dto.trade.PlaceOrderResponse placeOrderRaw(
+            String name, boolean isBuy, BigDecimal sz, BigDecimal limitPx,
+            Map<String, Object> orderType, boolean reduceOnly,
+            Cloid cloid, Map<String, Object> builder) throws IOException {
+        if (!metadataLoader.getDex().isEmpty()) {
+            Object vault = exchange.getExchangeSpecification().getExchangeSpecificParametersItem("vault");
+            Object owner = vault != null ? vault
+                    : exchange.getExchangeSpecification().getExchangeSpecificParametersItem("wallet");
+            if (!(owner instanceof String) || ((String) owner).isEmpty()) {
+                throw new IllegalStateException("Wallet address not configured");
+            }
+            Map<String, Object> modeRequest = new LinkedHashMap<>();
+            modeRequest.put("type", "userAbstraction");
+            modeRequest.put("user", owner);
+            if (!"disabled".equals(hyperliquidInfo.queryPublic("application/json", modeRequest))) {
+                throw new IOException("Unsupported or unresolved Hyperliquid account abstraction; "
+                        + "builder order placement is disabled");
+            }
+        }
         // Use HyperliquidAdapters for common order placement logic
         Map<String, Object> orderWire = org.knowm.xchange.hyperliquid.HyperliquidAdapters.createOrderWire(
                 getAssetIndex(name),
@@ -248,7 +278,8 @@ public class HyperliquidTradeServiceRaw extends HyperliquidBaseService {
                 sz,
                 reduceOnly,
                 orderType,
-                cloid
+                cloid,
+                metadataLoader.getSzDecimals(name)
         );
 
         Map<String, Object> action = org.knowm.xchange.hyperliquid.HyperliquidAdapters.createOrderAction(
@@ -303,9 +334,39 @@ public class HyperliquidTradeServiceRaw extends HyperliquidBaseService {
             Map<String, Object> orderType,
             boolean reduceOnly,
             Cloid cloid) throws IOException {
+        return modifyOrderRaw(orderId, name, isBuy, BigDecimal.valueOf(sz), BigDecimal.valueOf(limitPx),
+                orderType, reduceOnly, cloid);
+    }
+
+    /** Preserve original decimals through metadata validation and signing. */
+    public org.knowm.xchange.hyperliquid.dto.trade.PlaceOrderResponse modifyOrderRaw(
+            Object orderId,
+            String name,
+            boolean isBuy,
+            BigDecimal sz,
+            BigDecimal limitPx,
+            Map<String, Object> orderType,
+            boolean reduceOnly,
+            Cloid cloid) throws IOException {
+        if (!metadataLoader.getDex().isEmpty()) {
+            Object vault = exchange.getExchangeSpecification().getExchangeSpecificParametersItem("vault");
+            Object owner = vault != null ? vault
+                    : exchange.getExchangeSpecification().getExchangeSpecificParametersItem("wallet");
+            if (!(owner instanceof String) || ((String) owner).isEmpty()) {
+                throw new IllegalStateException("Wallet address not configured");
+            }
+            Map<String, Object> modeRequest = new LinkedHashMap<>();
+            modeRequest.put("type", "userAbstraction");
+            modeRequest.put("user", owner);
+            if (!"disabled".equals(hyperliquidInfo.queryPublic("application/json", modeRequest))) {
+                throw new IOException("Unsupported or unresolved Hyperliquid account abstraction; "
+                        + "builder order modification is disabled");
+            }
+        }
 
         Map<String, Object> action = createModifyAction(
-                orderId, getAssetIndex(name), isBuy, sz, limitPx, orderType, reduceOnly, cloid);
+                orderId, getAssetIndex(name), isBuy, sz, limitPx, orderType, reduceOnly, cloid,
+                metadataLoader.getSzDecimals(name));
 
         Map<String, Object> requestBody =
                 hyperliquidAuth.createSignedActionRequest(action, null);
@@ -322,6 +383,19 @@ public class HyperliquidTradeServiceRaw extends HyperliquidBaseService {
             Map<String, Object> orderType, boolean reduceOnly, Cloid cloid) {
         Map<String, Object> orderWire = HyperliquidAdapters.createOrderWire(
                 asset, isBuy, limitPx, sz, reduceOnly, orderType, cloid);
+        Map<String, Object> action = new LinkedHashMap<>();
+        action.put("type", "modify");
+        action.put("oid", orderId instanceof Cloid ? ((Cloid) orderId).toRaw() : orderId);
+        action.put("order", orderWire);
+        return action;
+    }
+
+    /** Exact-decimal single-modify action shared by HTTP and WS. */
+    public static Map<String, Object> createModifyAction(
+            Object orderId, int asset, boolean isBuy, BigDecimal sz, BigDecimal limitPx,
+            Map<String, Object> orderType, boolean reduceOnly, Cloid cloid, int szDecimals) {
+        Map<String, Object> orderWire = HyperliquidAdapters.createOrderWire(
+                asset, isBuy, limitPx, sz, reduceOnly, orderType, cloid, szDecimals);
         Map<String, Object> action = new LinkedHashMap<>();
         action.put("type", "modify");
         action.put("oid", orderId instanceof Cloid ? ((Cloid) orderId).toRaw() : orderId);

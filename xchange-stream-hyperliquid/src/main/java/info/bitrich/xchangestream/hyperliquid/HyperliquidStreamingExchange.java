@@ -36,9 +36,23 @@ public class HyperliquidStreamingExchange extends HyperliquidExchange implements
   protected void initServices() {
     super.initServices();
 
-    // Create streaming services ONCE during initialization
+    // Metadata is public and instance-local, including for credential-free public streaming.
+    String restApiUrl = getRestApiUrl();
+    ExchangeSpecification restSpec = new ExchangeSpecification(this.getClass());
+    restSpec.setSslUri(restApiUrl);
+    restSpec.setHost(restApiUrl.replace("https://", "").replace("/", ""));
+    org.knowm.xchange.hyperliquid.HyperliquidInfo hyperliquidInfo =
+        org.knowm.xchange.client.ExchangeRestProxyBuilder.forInterface(
+            org.knowm.xchange.hyperliquid.HyperliquidInfo.class, restSpec).build();
+    org.knowm.xchange.hyperliquid.service.HyperliquidMetadataLoader metadataLoader =
+        new org.knowm.xchange.hyperliquid.service.HyperliquidMetadataLoader(
+            hyperliquidInfo,
+            (String) exchangeSpecification.getExchangeSpecificParametersItem("dex"));
+
+    // Create streaming services ONCE during initialization.
     this.streamingService = new HyperliquidStreamingService(getApiUrl(), this.exchangeSpecification);
-    this.streamingMarketDataService = new HyperliquidStreamingMarketDataService(streamingService);
+    this.streamingMarketDataService =
+        new HyperliquidStreamingMarketDataService(streamingService, metadataLoader);
 
     // Initialize trade service with authentication if private key is available
     if (exchangeSpecification.getSecretKey() != null && !exchangeSpecification.getSecretKey().isEmpty()) {
@@ -52,25 +66,11 @@ public class HyperliquidStreamingExchange extends HyperliquidExchange implements
               (String) exchangeSpecification.getExchangeSpecificParametersItem("vault"), (String) exchangeSpecification.getExchangeSpecificParametersItem("wallet")
           );
 
-      // Create metadata loader using the info API with REST endpoint
-      // Convert WebSocket URL to REST API URL
-      String restApiUrl = getRestApiUrl();
-      ExchangeSpecification restSpec = new ExchangeSpecification(this.getClass());
-      restSpec.setSslUri(restApiUrl);
-      restSpec.setHost(restApiUrl.replace("https://", "").replace("/", ""));
-
-      org.knowm.xchange.hyperliquid.HyperliquidInfo hyperliquidInfo =
-          org.knowm.xchange.client.ExchangeRestProxyBuilder.forInterface(
-              org.knowm.xchange.hyperliquid.HyperliquidInfo.class,
-              restSpec
-          ).build();
-      org.knowm.xchange.hyperliquid.service.HyperliquidMetadataLoader metadataLoader =
-          new org.knowm.xchange.hyperliquid.service.HyperliquidMetadataLoader(hyperliquidInfo);
-
       this.streamingTradeService = new HyperliquidStreamingTradeService(
           streamingService,
           hyperliquidAuth,
-          metadataLoader
+          metadataLoader,
+          hyperliquidInfo
       );
     }
   }

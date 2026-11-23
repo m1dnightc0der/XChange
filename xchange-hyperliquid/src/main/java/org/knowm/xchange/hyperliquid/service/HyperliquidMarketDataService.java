@@ -38,23 +38,23 @@ public class HyperliquidMarketDataService extends HyperliquidMarketDataServiceRa
 
   @Override
   public Ticker getTicker(Instrument instrument, Object... args) throws IOException {
-    // Use allMids API to get ticker data
+    String coin = HyperliquidAdapters.adaptInstrumentToCoin(instrument, metadataLoader);
     HyperliquidAllMids allMids = getAllMids();
-    return HyperliquidAdapters.adaptTicker(allMids, instrument);
+    java.math.BigDecimal mid = allMids.getValue(coin);
+    return mid == null ? null : new Ticker.Builder()
+        .instrument(instrument).last(mid).timestamp(new Date()).build();
   }
 
   @Override
   public OrderBook getOrderBook(Instrument instrument, Object... args) throws IOException {
-    String coin = HyperliquidAdapters.adaptInstrumentToCoin(instrument);
-
-    
+    String coin = HyperliquidAdapters.adaptInstrumentToCoin(instrument, metadataLoader);
     HyperliquidL2Book l2Book = getL2Book(coin, null);
     return HyperliquidAdapters.adaptOrderBook(l2Book,instrument);
   }
 
   @Override
   public CandleStickData getCandleStickData(Instrument instrument, CandleStickDataParams params) throws IOException {
-    String coin = HyperliquidAdapters.adaptInstrumentToCoin(instrument);
+    String coin = HyperliquidAdapters.adaptInstrumentToCoin(instrument, metadataLoader);
     
     // Default parameters
     String interval = "1h"; // Default to 1 hour
@@ -87,7 +87,8 @@ public class HyperliquidMarketDataService extends HyperliquidMarketDataServiceRa
 
   @Override
   public Trades getTrades(Instrument instrument, Object... args) throws IOException {
-   return null;
+    String coin = HyperliquidAdapters.adaptInstrumentToCoin(instrument, metadataLoader);
+    return HyperliquidAdapters.adaptTrades(getRecentTrades(coin), instrument);
   }
 
   /**

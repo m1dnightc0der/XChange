@@ -18,6 +18,7 @@ public class HyperliquidBaseService extends BaseExchangeService<HyperliquidExcha
   protected final HyperliquidInfo hyperliquidInfo;
   protected final HyperliquidAuthenticated hyperliquidAuthenticated;
   protected final HyperliquidAuth hyperliquidAuth;
+  protected final HyperliquidMetadataLoader metadataLoader;
 
   /**
    * Constructor
@@ -38,6 +39,12 @@ public class HyperliquidBaseService extends BaseExchangeService<HyperliquidExcha
         exchange.getExchangeSpecification())
         .build();
     
+    Object dex = exchange.getExchangeSpecification().getExchangeSpecificParametersItem("dex");
+    if (dex != null && !(dex instanceof String)) {
+      throw new IllegalArgumentException("Hyperliquid dex must be a string or null");
+    }
+    metadataLoader = new HyperliquidMetadataLoader(hyperliquidInfo, (String) dex);
+
     // Authenticated Exchange API 
     hyperliquidAuthenticated = ExchangeRestProxyBuilder.forInterface(
         HyperliquidAuthenticated.class, 

@@ -641,7 +641,8 @@ public class P2pStreamingService extends NettyStreamingService<String> {
       return;
     }
     if (frame instanceof P2pWireCodec.TradeBatch) {
-      if (!tradeCoins.isEmpty()) processTrades((P2pWireCodec.TradeBatch) frame);
+      if (!tradeCoins.isEmpty()) processTrades((P2pWireCodec.TradeBatch) frame,
+          micros, nanos, decodeStartedNanos, decodedNanos);
       return;
     }
     if (frame instanceof P2pWireCodec.Status && ((P2pWireCodec.Status) frame).stream != 0) {
@@ -754,7 +755,8 @@ public class P2pStreamingService extends NettyStreamingService<String> {
     LOG.warn(lastTradeContinuityWarning);
   }
 
-  private void processTrades(P2pWireCodec.TradeBatch batch) {
+  private void processTrades(P2pWireCodec.TradeBatch batch, long ingressMicros,
+      long ingressNanos, long decodeStartedNanos, long decodedNanos) {
     long token = workerToken;
     if (!negotiated || !tradeSubscribed || tradeCursor == null) {
       fail(new IOException("Trade traffic before subscription"));
@@ -814,6 +816,12 @@ public class P2pStreamingService extends NettyStreamingService<String> {
           target = tradePublications;
         }
         // All current observers get this event even if the first one revokes the generation.
+        if (LOG.isDebugEnabled()) {
+          LOG.debug("P2P stage=trade_dispatch generation={} readiness={} coin={} id={} event_us={} "
+                  + "ingress_us={} ingress_ns={} decode_start_ns={} decoded_ns={} dispatch_ns={}",
+              token, readiness, publication.event.coin, publication.id, publication.event.eventTimeMicros,
+              ingressMicros, ingressNanos, decodeStartedNanos, decodedNanos, System.nanoTime());
+        }
         target.onNext(publication);
         partial.emittedPrefix = i + 1;
       }
@@ -922,6 +930,19 @@ public class P2pStreamingService extends NettyStreamingService<String> {
     synchronized (stateGate) {
       if (token != generation.get() || !bookLive) return;
       target = publications;
+    }
+    if (decoded != null && LOG.isDebugEnabled()) {
+      for (String coin : changed) {
+        BookProvenance debugProvenance = bookProvenance.get(coin);
+        LOG.debug("P2P stage=book_ready generation={} readiness={} coin={} height={} ordinal={} created_us={} "
+                + "ingress_us={} ingress_ns={} decode_start_ns={} decoded_ns={} "
+                + "apply_start_ns={} applied_ns={} ready_ns={}",
+            token, readiness, coin, debugProvenance == null ? "unavailable" : debugProvenance.cursor.height,
+            debugProvenance == null ? "unavailable" : debugProvenance.cursor.framesAtHeight,
+            debugProvenance == null ? "unavailable" : debugProvenance.createdAtMicros,
+            decoded.micros, nanos, decoded.decodeStartedNanos, decoded.decodedNanos,
+            decoded.applyStartedNanos, decoded.appliedNanos, readyNanos);
+      }
     }
     target.onNext(new Publication(token, Collections.unmodifiableMap(views)));
     if (decoded != null) {

@@ -46,9 +46,7 @@ public class HyperliquidTradeService extends HyperliquidTradeServiceRaw implemen
     @Override
     public OpenOrders getOpenOrders() throws IOException {
         List<org.knowm.xchange.hyperliquid.dto.trade.Order> rawResponse = getOpenOrdersRaw();
-        return HyperliquidAdapters.adaptOpenOrders(rawResponse);
-        // TODO: Convert raw response to OpenOrders using HyperliquidAdapters
-        // For now, return empty OpenOrders as placeholder
+        return HyperliquidAdapters.adaptOpenOrders(rawResponse, metadataLoader);
 
     }
 
@@ -71,11 +69,11 @@ public class HyperliquidTradeService extends HyperliquidTradeServiceRaw implemen
     @Override
     public String placeLimitOrder(LimitOrder limitOrder) throws IOException {
         // Extract parameters from XChange LimitOrder
-        String coin = limitOrder.getInstrument().getBase().getCurrencyCode();
+        String coin = HyperliquidAdapters.adaptInstrumentToCoin(limitOrder.getInstrument(), metadataLoader);
         boolean isBuy = limitOrder.getType() == Order.OrderType.BID ||
                         limitOrder.getType() == Order.OrderType.EXIT_ASK;
-        double size = limitOrder.getOriginalAmount().doubleValue();
-        double limitPrice = limitOrder.getLimitPrice().doubleValue();
+        BigDecimal size = limitOrder.getOriginalAmount();
+        BigDecimal limitPrice = limitOrder.getLimitPrice();
         String userRef = limitOrder.getUserReference();
         boolean reduceOnly = limitOrder.getType() == Order.OrderType.EXIT_BID ||
                              limitOrder.getType() == Order.OrderType.EXIT_ASK;
@@ -146,16 +144,19 @@ public class HyperliquidTradeService extends HyperliquidTradeServiceRaw implemen
         }
 
         // Extract parameters from XChange LimitOrder
-        String coin = limitOrder.getInstrument().getBase().getCurrencyCode();
-        boolean isBuy = limitOrder.getType().equals(Order.OrderType.BID);
-        double size = limitOrder.getOriginalAmount().doubleValue();
-        double limitPrice = limitOrder.getLimitPrice().doubleValue();
+        String coin = HyperliquidAdapters.adaptInstrumentToCoin(limitOrder.getInstrument(), metadataLoader);
+        boolean isBuy = limitOrder.getType() == Order.OrderType.BID ||
+                limitOrder.getType() == Order.OrderType.EXIT_ASK;
+        BigDecimal size = limitOrder.getOriginalAmount();
+        BigDecimal limitPrice = limitOrder.getLimitPrice();
         String userRef = limitOrder.getUserReference();
-        boolean reduceOnly = false; // Default to false
+        boolean reduceOnly = limitOrder.getType() == Order.OrderType.EXIT_BID ||
+                limitOrder.getType() == Order.OrderType.EXIT_ASK;
 
-        // Create order type structure (default to GTC limit order)
+        // Preserve protections when modifying an order, just as for initial placement.
         java.util.Map<String, Object> limitType = new java.util.LinkedHashMap<>();
-        limitType.put("tif", "Gtc");
+        limitType.put("tif", limitOrder.getOrderFlags().contains(TimeInForce.Alo) ? "Alo"
+                : limitOrder.getOrderFlags().contains(TimeInForce.Ioc) ? "Ioc" : "Gtc");
         java.util.Map<String, Object> orderType = new java.util.LinkedHashMap<>();
         orderType.put("limit", limitType);
 
@@ -170,7 +171,20 @@ public class HyperliquidTradeService extends HyperliquidTradeServiceRaw implemen
 
         }
 
-        // Modify the order using raw API
+        Object queryId = oid instanceof org.knowm.xchange.hyperliquid.dto.Cloid
+                ? ((org.knowm.xchange.hyperliquid.dto.Cloid) oid).toRaw() : oid;
+        org.knowm.xchange.hyperliquid.dto.trade.OrderResponse current = getOrderByOidRaw(queryId);
+        if (current == null || !current.isOrderFound() || current.getOrderDetails() == null) {
+            throw new IOException("Cannot modify an unresolved Hyperliquid order");
+        }
+        org.knowm.xchange.hyperliquid.dto.trade.Order owned = current.getOrderDetails();
+        if (!coin.equals(metadataLoader.getWireCoin(owned.getCoin()))
+                || (queryId instanceof Long && !queryId.toString().equals(owned.getOid()))
+                || (!(queryId instanceof Long) && !Objects.equals(queryId, owned.getCloid()))) {
+            throw new IOException("Hyperliquid order modification identity mismatch");
+        }
+
+        // Modify only the verified instrument; never move a foreign order into this namespace.
         PlaceOrderResponse rawResponse = modifyOrderRaw(
                 oid,
                 coin,
@@ -227,9 +241,32 @@ public class HyperliquidTradeService extends HyperliquidTradeServiceRaw implemen
 
     @Override
     public boolean cancelOrder(String orderId) throws IOException {
-
-        throw new NotAvailableFromExchangeException("cancel by order id only not support by hyperliquid. symbol needs to be provdied");
-
+        if (orderId == null || orderId.isEmpty()) {
+            throw new IllegalArgumentException("Order ID is required for cancellation");
+        }
+        Object queryId = orderId.matches("\\d+") ? Long.valueOf(orderId)
+                : HyperliquidAdapters.adaptUserReferenceToCoid(orderId).toRaw();
+        org.knowm.xchange.hyperliquid.dto.trade.OrderResponse response = getOrderByOidRaw(queryId);
+        if (response == null) {
+            throw new IOException("Missing Hyperliquid order status response");
+        }
+        if ("unknownOid".equals(response.getStatus())) {
+            return false;
+        }
+        org.knowm.xchange.hyperliquid.dto.trade.Order owned = response.getOrderDetails();
+        if (!response.isOrderFound() || owned == null
+                || response.getOrderStatus() == null || response.getOrderStatus().trim().isEmpty()) {
+            throw new IOException("Invalid Hyperliquid order status response");
+        }
+        // Resolve ownership before a nonce or signature is produced. OIDs alone are not a scope.
+        String wireCoin = metadataLoader.getWireCoin(owned.getCoin());
+        if (queryId instanceof Long && !orderId.equals(owned.getOid())) {
+            throw new IOException("Hyperliquid order status ID mismatch");
+        }
+        if (!(queryId instanceof Long) && !Objects.equals(queryId, owned.getCloid())) {
+            throw new IOException("Hyperliquid order status client ID mismatch");
+        }
+        return cancelOrder(orderId, wireCoin);
     }
 
     private boolean cancelOrder(String orderId, String symbol) throws IOException {
@@ -306,24 +343,44 @@ public class HyperliquidTradeService extends HyperliquidTradeServiceRaw implemen
 
     @Override
     public boolean cancelOrder(CancelOrderParams params) throws IOException {
-
-        if (params instanceof HyperliquidTradeParams.HyperliquidCancelOrderParams) {
-            HyperliquidTradeParams.HyperliquidCancelOrderParams hyperliquidCancelOrderParams = (HyperliquidTradeParams.HyperliquidCancelOrderParams) params;
-            String id = ((CancelOrderByIdParams) params).getOrderId();
-            String instrumentId = hyperliquidCancelOrderParams.getInstrument().getBase().toString();
-            return cancelOrder(id, instrumentId, hyperliquidCancelOrderParams.isFast());
-        } else if (params instanceof CancelOrderByIdParams && params instanceof CancelOrderByInstrument) {
-
-            String id = ((CancelOrderByIdParams) params).getOrderId();
-            String instrumentId = ((CancelOrderByInstrument) params).getInstrument().getBase().toString();
-            return cancelOrder(id, instrumentId);
-
-
-        } else {
+        if (!(params instanceof CancelOrderByIdParams) || !(params instanceof CancelOrderByInstrument)) {
             throw new IOException("CancelOrderParams must implement CancelOrderByIdParams and CancelOrderByInstrument interface.");
         }
 
+        String id = ((CancelOrderByIdParams) params).getOrderId();
+        String instrumentId = HyperliquidAdapters.adaptInstrumentToCoin(
+                ((CancelOrderByInstrument) params).getInstrument(), metadataLoader);
+        boolean fast = params instanceof HyperliquidTradeParams.HyperliquidCancelOrderParams
+                && ((HyperliquidTradeParams.HyperliquidCancelOrderParams) params).isFast();
 
+        // Native parameterized cancellation retains its no-lookup path. Builder OIDs and
+        // Cloids must resolve to the requested selected instrument before signing.
+        if (!metadataLoader.getDex().isEmpty()) {
+            if (id == null || id.isEmpty()) {
+                throw new IllegalArgumentException("Order ID is required for cancellation");
+            }
+            Object queryId = id.matches("\\d+") ? Long.valueOf(id)
+                    : HyperliquidAdapters.adaptUserReferenceToCoid(id).toRaw();
+            org.knowm.xchange.hyperliquid.dto.trade.OrderResponse response = getOrderByOidRaw(queryId);
+            if (response == null) {
+                throw new IOException("Missing Hyperliquid order status response");
+            }
+            if ("unknownOid".equals(response.getStatus())) {
+                return false;
+            }
+            if (!response.isOrderFound() || response.getOrderDetails() == null
+                    || response.getOrderStatus() == null || response.getOrderStatus().trim().isEmpty()) {
+                throw new IOException("Invalid Hyperliquid order status response");
+            }
+            org.knowm.xchange.hyperliquid.dto.trade.Order owned = response.getOrderDetails();
+            if (!instrumentId.equals(owned.getCoin())
+                    || (queryId instanceof Long ? !queryId.toString().equals(owned.getOid())
+                    : !Objects.equals(queryId, owned.getCloid()))) {
+                throw new IOException("Hyperliquid order cancellation identity mismatch");
+            }
+        }
+
+        return cancelOrder(id, instrumentId, fast);
     }
 
     @Override
@@ -339,117 +396,71 @@ public class HyperliquidTradeService extends HyperliquidTradeServiceRaw implemen
     @Override
     public OpenPositions getOpenPositions() throws IOException {
         HyperliquidClearinghouseState state = getClearinghouseState();
-        Collection<OpenPosition> positions = HyperliquidAdapters.adaptOpenPositions(state);
+        Collection<OpenPosition> positions = HyperliquidAdapters.adaptOpenPositions(state, metadataLoader);
         return new OpenPositions(new ArrayList<>(positions));
     }
 
     @Override
     public Collection<Order> getOrder(OrderQueryParams... orderQueryParams) throws IOException {
-        String[] orderIds = Arrays.stream(orderQueryParams)
-                .filter(orderQueryParam -> orderQueryParam instanceof OrderQueryParamInstrument)
-                .map(OrderQueryParams::getOrderId)
-                .toArray(String[]::new);
-
-
-        String[] clientOrderIds = Arrays.stream(orderQueryParams)
-                .filter(orderQueryParam -> orderQueryParam instanceof ClientOrderIdQueryParamInstrument)
-                .map(OrderQueryParams::getOrderId)
-                .toArray(String[]::new);
-
-
         ArrayList<Order> orders = new ArrayList<>();
-
-
-        for (String orderId : orderIds) {
-            org.knowm.xchange.hyperliquid.dto.trade.OrderResponse response = getOrderByOidRaw(Long.valueOf(orderId));
-
-            // Check if order was found and extract the order details
-            if (response.isOrderFound() && response.getOrderDetails() != null) {
-                org.knowm.xchange.hyperliquid.dto.trade.Order hyperliquidOrder = response.getOrderDetails();
-
-                // Convert Hyperliquid order to XChange Order
-                Order xchangeOrder = HyperliquidAdapters.adaptOrder(hyperliquidOrder);
-                Order.OrderStatus orderStatus = HyperliquidAdapters.adaptOrderStatus(response.getOrderStatus());
-                xchangeOrder.setOrderStatus(orderStatus);
-                if (xchangeOrder.getCumulativeAmount().compareTo(BigDecimal.ZERO) != 0) {
-                    List<Fill> fills = getFillsByTime(xchangeOrder.getTimestamp().getTime(), (new Date()).getTime()).stream()
-                            .filter(fill -> xchangeOrder.getId().equals(fill.getOrderId().toString()))
-                            .collect(Collectors.toList());
-                    ;
-                    if (!fills.isEmpty()) {
-                        // Calculate weighted average price
-                        BigDecimal totalValue = fills.stream()
-                                .map(fill -> fill.getPriceAsBigDecimal().multiply(fill.getSizeAsBigDecimal()))
-                                .reduce(BigDecimal.ZERO, BigDecimal::add);
-
-                        BigDecimal totalSize = fills.stream()
-                                .map(Fill::getSizeAsBigDecimal)
-                                .reduce(BigDecimal.ZERO, BigDecimal::add);
-
-                        BigDecimal avgPrice = totalSize.compareTo(BigDecimal.ZERO) > 0
-                                ? totalValue.divide(totalSize, 8, BigDecimal.ROUND_HALF_UP)
-                                : BigDecimal.ZERO;
-
-                        if (avgPrice.compareTo(BigDecimal.ZERO) != 0) {
-                            xchangeOrder.setAveragePrice(avgPrice);
-                            xchangeOrder.setCumulativeAmount(totalSize);
-                        }
-                    } else {
-                        xchangeOrder.setCumulativeAmount(BigDecimal.ZERO);
-                    }
-
-
-                }
-                orders.add(xchangeOrder);
+        for (OrderQueryParams query : orderQueryParams) {
+            org.knowm.xchange.instrument.Instrument instrument;
+            Object queryId;
+            if (query instanceof ClientOrderIdQueryParamInstrument) {
+                instrument = ((ClientOrderIdQueryParamInstrument) query).getInstrument();
+                queryId = HyperliquidAdapters.adaptUserReferenceToCoid(query.getOrderId()).toRaw();
+            } else if (query instanceof OrderQueryParamInstrument) {
+                instrument = ((OrderQueryParamInstrument) query).getInstrument();
+                queryId = Long.valueOf(query.getOrderId());
+            } else {
+                throw new IllegalArgumentException("Hyperliquid order query requires an instrument");
             }
-
-
-        }
-
-        for (String orderId : clientOrderIds) {
-            org.knowm.xchange.hyperliquid.dto.trade.OrderResponse response = getOrderByOidRaw(HyperliquidAdapters.adaptUserReferenceToCoid(orderId).toRaw());
-
-            // Check if order was found and extract the order details
-            if (response.isOrderFound() && response.getOrderDetails() != null) {
-                org.knowm.xchange.hyperliquid.dto.trade.Order hyperliquidOrder = response.getOrderDetails();
-
-                // Convert Hyperliquid order to XChange Order
-                Order xchangeOrder = HyperliquidAdapters.adaptOrder(hyperliquidOrder);
-                Order.OrderStatus orderStatus = HyperliquidAdapters.adaptOrderStatus(response.getOrderStatus());
-                xchangeOrder.setOrderStatus(orderStatus);
-                if (xchangeOrder.getCumulativeAmount().compareTo(BigDecimal.ZERO) != 0) {
-                    List<Fill> fills = getFillsByTime(xchangeOrder.getTimestamp().getTime(), (new Date()).getTime()).stream()
-                            .filter(fill -> xchangeOrder.getId().equals(fill.getOrderId().toString()))
-                            .collect(Collectors.toList());
-                    ;
-                    if (!fills.isEmpty()) {
-                        // Calculate weighted average price
-                        BigDecimal totalValue = fills.stream()
-                                .map(fill -> fill.getPriceAsBigDecimal().multiply(fill.getSizeAsBigDecimal()))
-                                .reduce(BigDecimal.ZERO, BigDecimal::add);
-
-                        BigDecimal totalSize = fills.stream()
-                                .map(Fill::getSizeAsBigDecimal)
-                                .reduce(BigDecimal.ZERO, BigDecimal::add);
-
-                        BigDecimal avgPrice = totalSize.compareTo(BigDecimal.ZERO) > 0
-                                ? totalValue.divide(totalSize, 8, BigDecimal.ROUND_HALF_UP)
-                                : BigDecimal.ZERO;
-
-                        if (avgPrice.compareTo(BigDecimal.ZERO) != 0) {
-                            xchangeOrder.setAveragePrice(avgPrice);
-                            xchangeOrder.setCumulativeAmount(totalSize);
-                        }
-                    } else {
-                        xchangeOrder.setCumulativeAmount(BigDecimal.ZERO);
-                    }
-
-
-                }
-                orders.add(xchangeOrder);
+            String expectedCoin = HyperliquidAdapters.adaptInstrumentToCoin(instrument, metadataLoader);
+            org.knowm.xchange.hyperliquid.dto.trade.OrderResponse response = getOrderByOidRaw(queryId);
+            if (response == null) {
+                throw new IOException("Missing Hyperliquid order status response");
             }
-
-
+            if ("unknownOid".equals(response.getStatus())) {
+                continue;
+            }
+            org.knowm.xchange.hyperliquid.dto.trade.Order raw = response.getOrderDetails();
+            if (!response.isOrderFound() || raw == null
+                    || response.getOrderStatus() == null || response.getOrderStatus().trim().isEmpty()) {
+                throw new IOException("Invalid Hyperliquid order status response");
+            }
+            if (!expectedCoin.equals(raw.getCoin())) {
+                throw new IOException("Hyperliquid order status differs from requested instrument");
+            }
+            if (queryId instanceof Long ? !query.getOrderId().equals(raw.getOid())
+                    : !Objects.equals(queryId, raw.getCloid())) {
+                throw new IOException("Hyperliquid order status ID mismatch");
+            }
+            Order order = HyperliquidAdapters.adaptOrder(raw, metadataLoader);
+            order.setOrderStatus(HyperliquidAdapters.adaptOrderStatus(response.getOrderStatus()));
+            if (order.getCumulativeAmount().signum() != 0) {
+                // Account-wide fills cannot be joined by OID alone across DEX namespaces.
+                Map<String, Fill> selectedFills = new LinkedHashMap<>();
+                for (Fill fill : getFillsByTime(order.getTimestamp().getTime(), new Date().getTime())) {
+                    if (fill != null && expectedCoin.equals(fill.getCoin())
+                            && Objects.equals(order.getId(), String.valueOf(fill.getOrderId()))) {
+                        if (fill.getTradeId() == null) {
+                            throw new IOException("Missing Hyperliquid fill trade ID");
+                        }
+                        selectedFills.putIfAbsent(fill.getTradeId().toString(), fill);
+                    }
+                }
+                BigDecimal totalSize = BigDecimal.ZERO;
+                BigDecimal totalValue = BigDecimal.ZERO;
+                for (Fill fill : selectedFills.values()) {
+                    totalSize = totalSize.add(fill.getSizeAsBigDecimal());
+                    totalValue = totalValue.add(fill.getPriceAsBigDecimal().multiply(fill.getSizeAsBigDecimal()));
+                }
+                // A bounded history can be incomplete. Never erase the status snapshot's fill quantity.
+                if (totalSize.signum() > 0 && totalSize.compareTo(order.getCumulativeAmount()) == 0) {
+                    order.setAveragePrice(totalValue.divide(totalSize, 8, java.math.RoundingMode.HALF_UP));
+                }
+            }
+            orders.add(order);
         }
         return orders;
     }

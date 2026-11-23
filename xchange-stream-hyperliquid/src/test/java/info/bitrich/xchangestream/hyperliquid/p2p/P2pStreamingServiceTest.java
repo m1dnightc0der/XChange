@@ -3,6 +3,10 @@ package info.bitrich.xchangestream.hyperliquid.p2p;
 import static org.junit.Assert.*;
 import static org.mockito.Mockito.*;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import info.bitrich.xchangestream.service.netty.WebSocketClientHandler;
 import io.netty.buffer.Unpooled;
@@ -40,11 +44,15 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import org.junit.Test;
 import org.knowm.xchange.currency.CurrencyPair;
 import org.knowm.xchange.derivative.FuturesContract;
 import org.knowm.xchange.dto.marketdata.OrderBook;
 import org.knowm.xchange.dto.marketdata.Ticker;
+import org.slf4j.LoggerFactory;
 
 /** Real provider handler + EmbeddedChannel ownership; no network or inherited global Rx hooks. */
 public class P2pStreamingServiceTest {
@@ -66,8 +74,19 @@ public class P2pStreamingServiceTest {
         SyntheticWire.order(1, true, "BTC", "99", "3"));
     P2pWireCodec.Diff firstDiff = (P2pWireCodec.Diff) new P2pWireCodec().decode(firstBytes);
     P2pWireCodec.Diff secondDiff = (P2pWireCodec.Diff) new P2pWireCodec().decode(secondBytes);
+    Logger logger = (Logger) LoggerFactory.getLogger(P2pStreamingService.class);
+    Level previousLevel = logger.getLevel();
+    ListAppender<ILoggingEvent> logs = new ListAppender<>();
+    logs.list = new CopyOnWriteArrayList<>();
     try {
+      logs.start();
+      logger.addAppender(logs);
+      logger.setLevel(Level.DEBUG);
       TestObserver<OrderBook> books = service.book("BTC").skip(1).doOnNext(view -> {
+        if (logger.isDebugEnabled()) {
+          assertEquals(cursors.size() + 1L, logs.list.stream()
+              .filter(event -> event.getFormattedMessage().contains("stage=book_ready ")).count());
+        }
         // Capture the validated cursor at publication, not after both frames have been applied.
         cursors.add(service.getCursor());
         tickers.add(view.toTicker(instrument));
@@ -78,6 +97,8 @@ public class P2pStreamingServiceTest {
       awaitWorker(service);
       assertEquals(P2pStreamingService.Readiness.LIVE, service.getReadiness());
       books.assertNoValues(); // Skip only the initial snapshot, which has no block time.
+      assertFalse(logs.list.stream()
+          .anyMatch(event -> event.getFormattedMessage().contains("stage=book_ready ")));
       service.frame(firstBytes);
       awaitWorker(service);
       service.frame(secondBytes);
@@ -92,6 +113,10 @@ public class P2pStreamingServiceTest {
       assertEquals(new BigDecimal("2"), books.values().get(0).getBids().get(0).getOriginalAmount());
       assertEquals(new BigDecimal("3"), books.values().get(1).getBids().get(0).getOriginalAmount());
       P2pWireCodec.Diff[] diffs = {firstDiff, secondDiff};
+      List<ILoggingEvent> readyLogs = logs.list.stream()
+          .filter(event -> event.getFormattedMessage().contains("stage=book_ready "))
+          .collect(Collectors.toList());
+      assertEquals(2, readyLogs.size());
       for (int i = 0; i < diffs.length; i++) {
         P2pStreamingService.Observation observation = observations.values().get(i);
         assertEquals(diffs[i].sequence, observation.getSequence());
@@ -101,8 +126,41 @@ public class P2pStreamingServiceTest {
         assertNotEquals(expectedMillis, observation.getIngressEpochMicros() / 1000);
         assertBookTimestamps(books.values().get(i), tickers.get(i), new Date(expectedMillis));
         assertBookProvenance(books.values().get(i), diffs[i].blockTimeMicros, 101, i + 1);
+        ILoggingEvent diagnostic = readyLogs.get(i);
+        assertEquals(Level.DEBUG, diagnostic.getLevel());
+        assertNull(diagnostic.getThrowableProxy());
+        // An exact scalar-only record excludes prices, sizes, orders and exception payloads.
+        assertEquals("P2P stage=book_ready generation=" + observation.getGeneration()
+            + " readiness=LIVE coin=BTC height=101 ordinal=" + (i + 1)
+            + " created_us=" + diffs[i].blockTimeMicros
+            + " ingress_us=" + observation.getIngressEpochMicros()
+            + " ingress_ns=" + observation.getIngressNanos()
+            + " decode_start_ns=" + observation.getDecodeStartedNanos()
+            + " decoded_ns=" + observation.getDecodedNanos()
+            + " apply_start_ns=" + observation.getApplyStartedNanos()
+            + " applied_ns=" + observation.getAppliedNanos()
+            + " ready_ns=" + observation.getReadyNanos(), diagnostic.getFormattedMessage());
+        assertTrue(observation.getIngressNanos() <= observation.getDecodeStartedNanos());
+        assertTrue(observation.getDecodeStartedNanos() <= observation.getDecodedNanos());
+        assertTrue(observation.getDecodedNanos() <= observation.getApplyStartedNanos());
+        assertTrue(observation.getApplyStartedNanos() <= observation.getAppliedNanos());
+        assertTrue(observation.getAppliedNanos() <= observation.getReadyNanos());
       }
-    } finally { service.stop(); }
+      logger.setLevel(Level.INFO);
+      service.frame(diffAtBlockTime(3, 101, blockTimeMicros,
+          SyntheticWire.order(1, true, "BTC", "99", "4")));
+      awaitWorker(service);
+      books.assertValueCount(3).assertNoErrors();
+      observations.assertValueCount(3).assertNoErrors();
+      assertCursor(service.getCursor(), 101, 3);
+      assertEquals(2, logs.list.stream()
+          .filter(event -> event.getFormattedMessage().contains("stage=book_ready ")).count());
+    } finally {
+      logger.detachAppender(logs);
+      logger.setLevel(previousLevel);
+      logs.stop();
+      service.stop();
+    }
   }
 
   @Test(timeout = 10000) public void snapshotOnlyPublicationHasNoExchangeTimestamp() throws Exception {
@@ -185,7 +243,14 @@ public class P2pStreamingServiceTest {
     FuturesContract btc = new FuturesContract("BTC/USDC/PERP");
     FuturesContract eth = new FuturesContract("ETH/USDC/PERP");
     long btcMicros = 1_700_000_000_123_456L, ethMicros = btcMicros + 2_000_000L;
+    Logger logger = (Logger) LoggerFactory.getLogger(P2pStreamingService.class);
+    Level previousLevel = logger.getLevel();
+    ListAppender<ILoggingEvent> logs = new ListAppender<>();
+    logs.list = new CopyOnWriteArrayList<>();
     try {
+      logs.start();
+      logger.addAppender(logs);
+      logger.setLevel(Level.DEBUG);
       TestObserver<P2pOrderBook.View> btcBooks = service.book("BTC").test();
       TestObserver<P2pOrderBook.View> ethBooks = service.book("ETH").test();
       service.start(); service.negotiate();
@@ -199,6 +264,8 @@ public class P2pStreamingServiceTest {
       P2pOrderBook.View untouched = ethBooks.values().get(0);
       assertNull(untouched.createdAtMicros);
       assertBookTimestamps(untouched.toOrderBook(eth), untouched.toTicker(eth), null);
+      assertFalse(logs.list.stream()
+          .anyMatch(event -> event.getFormattedMessage().contains("stage=book_ready ")));
       service.frame(diffAtBlockTime(2, 102, ethMicros,
           SyntheticWire.order(2, true, "ETH", "9", "2")));
       awaitWorker(service);
@@ -212,7 +279,21 @@ public class P2pStreamingServiceTest {
       assertBookProvenance(btcBooks.values().get(1).toOrderBook(btc), BigInteger.valueOf(btcMicros), 101, 1);
       assertBookProvenance(ethBooks.values().get(2).toOrderBook(eth), BigInteger.valueOf(ethMicros), 102, 1);
       assertNull(untouched.createdAtMicros);
-    } finally { service.stop(); }
+      List<ILoggingEvent> readyLogs = logs.list.stream()
+          .filter(event -> event.getFormattedMessage().contains("stage=book_ready "))
+          .collect(Collectors.toList());
+      assertEquals("Only the decoded ETH change, not BTC or status/bootstrap", 1, readyLogs.size());
+      assertTrue(readyLogs.get(0).getFormattedMessage().startsWith(
+          "P2P stage=book_ready generation=" + service.getGeneration()
+              + " readiness=LIVE coin=ETH height=102 ordinal=1 created_us=" + ethMicros + " "));
+      assertEquals(Level.DEBUG, readyLogs.get(0).getLevel());
+      assertNull(readyLogs.get(0).getThrowableProxy());
+    } finally {
+      logger.detachAppender(logs);
+      logger.setLevel(previousLevel);
+      logs.stop();
+      service.stop();
+    }
   }
 
   @Test(timeout = 10000) public void coldSnapshotClearsPreviousBlockProvenance() throws Exception {
@@ -800,16 +881,26 @@ public class P2pStreamingServiceTest {
       service.frame(SyntheticWire.status(0, 1, 100, 0));
       waitFor(() -> service.getReadiness() == P2pStreamingService.Readiness.LIVE);
       awaitWorker(service);
+      // This fixture controls the health clock explicitly. Do not let the scheduled watchdog
+      // race the deliberate expiry between setting the timestamp and supplying fresh ingress.
+      java.util.concurrent.ScheduledExecutorService watchdog =
+          (java.util.concurrent.ScheduledExecutorService) field(service, "watchdog").get(service);
+      watchdog.shutdownNow();
+      assertTrue(watchdog.awaitTermination(3, TimeUnit.SECONDS));
       Object owner = handler(service);
       java.lang.reflect.Field lastIngress = field(owner, "lastIngressNanos");
-      java.lang.reflect.Method check = P2pStreamingService.class.getDeclaredMethod("checkHealth");
-      check.setAccessible(true);
+      long liveGeneration = service.getGeneration();
       lastIngress.setLong(owner, System.nanoTime() - TimeUnit.SECONDS.toNanos(31));
-      service.frame(new SyntheticWire.Bytes().u8(0).u64(0).bytes());
-      check.invoke(service);
+      service.frame(blockHeight(101));
+      // Ingress is asynchronous: assert only after the decoder has accepted the whole frame.
+      awaitWorker(service);
+      checkHealth(service);
       assertEquals(P2pStreamingService.Readiness.LIVE, service.getReadiness());
+      assertEquals(liveGeneration, service.getGeneration());
+      assertNull(service.getLastFailure());
+      assertTrue(service.channel.isOpen());
       lastIngress.setLong(owner, System.nanoTime() - TimeUnit.SECONDS.toNanos(31));
-      check.invoke(service);
+      checkHealth(service);
       assertNotEquals(P2pStreamingService.Readiness.LIVE, service.getReadiness());
       waitFor(() -> !service.channel.isOpen());
     } finally { service.stop(); }
@@ -1101,14 +1192,32 @@ public class P2pStreamingServiceTest {
     Harness service = new Harness(Collections.emptySet(), Collections.singleton("BTC"), (coins, min) -> {
       throw new AssertionError("Trade-only mode must not fetch an HTTP snapshot");
     }, 32);
+    Logger logger = (Logger) LoggerFactory.getLogger(P2pStreamingService.class);
+    Level previousLevel = logger.getLevel();
+    ListAppender<ILoggingEvent> logs = new ListAppender<>();
+    logs.list = new CopyOnWriteArrayList<>();
     try {
-      TestObserver<P2pStreamingService.TradePublication> first = service.trades("BTC").test();
+      logs.start();
+      logger.addAppender(logs);
+      logger.setLevel(Level.DEBUG);
+      TestObserver<P2pStreamingService.TradePublication> first = service.trades("BTC").doOnNext(publication -> {
+        if (logger.isDebugEnabled()) {
+          assertTrue(logs.list.stream().anyMatch(event -> event.getFormattedMessage()
+              .contains("stage=trade_dispatch ") && event.getFormattedMessage()
+              .contains(" id=" + publication.id + " ")));
+        }
+      }).test();
       TestObserver<P2pStreamingService.TradePublication> second = service.trades("BTC").test();
       service.startTrades(200);
       service.frame(SyntheticWire.status(3, 1, 200, 0));
       waitFor(() -> service.getReadiness() == P2pStreamingService.Readiness.LIVE);
       service.frame(tradeBatch(1, 200, tradeEvent("BTC", true), tradeEvent("BTC", true), tradeEvent("BTC", false)));
       waitFor(() -> first.values().size() == 3 && second.values().size() == 3);
+      awaitWorker(service);
+      List<ILoggingEvent> dispatchLogs = logs.list.stream()
+          .filter(event -> event.getFormattedMessage().contains("stage=trade_dispatch "))
+          .collect(Collectors.toList());
+      assertEquals(3, dispatchLogs.size());
       for (int i = 0; i < 3; i++) {
         P2pStreamingService.TradePublication publication = first.values().get(i);
         assertEquals("p2p:trades:200:1:" + i, publication.id);
@@ -1118,20 +1227,58 @@ public class P2pStreamingServiceTest {
         assertEquals(0, new BigDecimal("10.25").compareTo(publication.event.price));
         assertEquals(0, new BigDecimal("2.5").compareTo(publication.event.size));
         assertEquals(i < 2, publication.event.buy);
+        ILoggingEvent diagnostic = dispatchLogs.get(i);
+        assertEquals(Level.DEBUG, diagnostic.getLevel());
+        assertNull(diagnostic.getThrowableProxy());
+        // Match the entire scalar-only record: no prices, amounts, addresses or payloads.
+        Matcher phases = Pattern.compile("P2P stage=trade_dispatch generation=" + service.getGeneration()
+            + " readiness=LIVE coin=BTC id=" + Pattern.quote(publication.id)
+            + " event_us=123456789 ingress_us=(\\d+) ingress_ns=(-?\\d+)"
+            + " decode_start_ns=(-?\\d+) decoded_ns=(-?\\d+) dispatch_ns=(-?\\d+)")
+            .matcher(diagnostic.getFormattedMessage());
+        assertTrue(diagnostic.getFormattedMessage(), phases.matches());
+        assertTrue(Long.parseLong(phases.group(1)) > 0);
+        assertNotEquals(publication.event.eventTimeMicros.longValueExact(), Long.parseLong(phases.group(1)));
+        assertTrue(Long.parseLong(phases.group(2)) <= Long.parseLong(phases.group(3)));
+        assertTrue(Long.parseLong(phases.group(3)) <= Long.parseLong(phases.group(4)));
+        assertTrue(Long.parseLong(phases.group(4)) <= Long.parseLong(phases.group(5)));
+        if (i > 0) {
+          // Every event in a decoded batch retains the same original ingress/decode stamps.
+          for (int stamp = 5; stamp <= 8; stamp++) {
+            assertEquals(dispatchLogs.get(0).getArgumentArray()[stamp], diagnostic.getArgumentArray()[stamp]);
+          }
+        }
       }
       TestObserver<P2pStreamingService.TradePublication> late = service.trades("BTC").test();
       late.assertNoValues();
       second.dispose();
+      logger.setLevel(Level.INFO);
       service.frame(tradeBatch(2, 200, tradeEvent("BTC", true)));
       waitFor(() -> first.values().size() == 4 && late.values().size() == 1);
       assertEquals("p2p:trades:200:2:0", late.values().get(0).id);
       assertEquals(first.values().get(3).id, late.values().get(0).id);
       second.assertValueCount(3);
+      awaitWorker(service);
+      assertEquals(3, logs.list.stream()
+          .filter(event -> event.getFormattedMessage().contains("stage=trade_dispatch ")).count());
+      logger.setLevel(Level.DEBUG);
       service.frame(tradeBatch(3, 201, tradeEvent("BTC", true)));
       waitFor(() -> first.values().size() == 5 && late.values().size() == 2);
       assertEquals("p2p:trades:201:1:0", first.values().get(4).id); // Not connection sequence 3.
       assertEquals(3, service.sent.size()); // Observers never create extra wire subscriptions.
-    } finally { service.stop(); }
+      awaitWorker(service);
+      first.assertNoErrors();
+      late.assertNoErrors();
+      assertEquals(4, logs.list.stream()
+          .filter(event -> event.getFormattedMessage().contains("stage=trade_dispatch ")).count());
+      assertTrue(logs.list.stream().anyMatch(event -> event.getFormattedMessage()
+          .contains(" id=p2p:trades:201:1:0 event_us=123456789 ")));
+    } finally {
+      logger.detachAppender(logs);
+      logger.setLevel(previousLevel);
+      logs.stop();
+      service.stop();
+    }
   }
 
   @Test(timeout = 10000) public void malformedLaterTradeOrForeignCoinRejectsWholeBatchBeforeAnyPublication() throws Exception {
@@ -1786,7 +1933,14 @@ public class P2pStreamingServiceTest {
     for (long height : Arrays.asList(200L, 201L)) {
       Harness service = tradeOnlyService();
       AtomicInteger interruptions = new AtomicInteger();
+      Logger logger = (Logger) LoggerFactory.getLogger(P2pStreamingService.class);
+      Level previousLevel = logger.getLevel();
+      ListAppender<ILoggingEvent> logs = new ListAppender<>();
+      logs.list = new CopyOnWriteArrayList<>();
       try {
+        logs.start();
+        logger.addAppender(logs);
+        logger.setLevel(Level.DEBUG);
         TestObserver<P2pStreamingService.TradePublication> first = service.trades("BTC").doOnNext(event -> {
           if (interruptions.compareAndSet(0, 1)) {
             service.channel.close(); service.channel.runPendingTasks();
@@ -1807,6 +1961,11 @@ public class P2pStreamingServiceTest {
         assertTradeIds(first, prefix + "0");
         assertTradeIds(second, prefix + "0");
         assertCursor(service.getTradeCursor(), 200, 1); // Neither frame count nor new height committed.
+        assertEquals(1, logs.list.stream()
+            .filter(event -> event.getFormattedMessage().contains("stage=trade_dispatch ")).count());
+        assertTrue(logs.list.stream().anyMatch(event -> event.getFormattedMessage().startsWith(
+            "P2P stage=trade_dispatch generation=" + oldGeneration
+                + " readiness=LIVE coin=BTC id=" + prefix + "0 ")));
         restartTrades(service, 200);
         service.frame(tradeBatch(1, 200));
         service.frame(interrupted);
@@ -1816,7 +1975,24 @@ public class P2pStreamingServiceTest {
         assertTradeIds(second, prefix + "0", prefix + "1", prefix + "2");
         assertCursor(service.getTradeCursor(), height, height == 200 ? 2 : 1);
         assertEquals(P2pStreamingService.Readiness.LIVE, service.getReadiness());
-      } finally { service.stop(); }
+        List<ILoggingEvent> dispatchLogs = logs.list.stream()
+            .filter(event -> event.getFormattedMessage().contains("stage=trade_dispatch "))
+            .collect(Collectors.toList());
+        assertEquals("Committed prefix is not logged again on replay", 3, dispatchLogs.size());
+        for (int i = 0; i < 3; i++) {
+          assertTrue(dispatchLogs.get(i).getFormattedMessage().startsWith(
+              "P2P stage=trade_dispatch generation=" + (i == 0 ? oldGeneration : service.getGeneration())
+                  + " readiness=" + (i == 0 ? "LIVE" : "CATCHING_UP")
+                  + " coin=BTC id=" + prefix + i + " event_us=123456789 "));
+          assertEquals(Level.DEBUG, dispatchLogs.get(i).getLevel());
+          assertNull(dispatchLogs.get(i).getThrowableProxy());
+        }
+      } finally {
+        logger.detachAppender(logs);
+        logger.setLevel(previousLevel);
+        logs.stop();
+        service.stop();
+      }
     }
   }
 
@@ -1854,7 +2030,14 @@ public class P2pStreamingServiceTest {
 
   @Test(timeout = 10000) public void staleGenerationTradeCallbacksCannotPublishAdvanceCursorOrInvalidateReplacement() throws Exception {
     Harness service = tradeOnlyService();
+    Logger logger = (Logger) LoggerFactory.getLogger(P2pStreamingService.class);
+    Level previousLevel = logger.getLevel();
+    ListAppender<ILoggingEvent> logs = new ListAppender<>();
+    logs.list = new CopyOnWriteArrayList<>();
     try {
+      logs.start();
+      logger.addAppender(logs);
+      logger.setLevel(Level.DEBUG);
       TestObserver<P2pStreamingService.TradePublication> trades = service.trades("BTC").test();
       service.startTrades(200);
       service.frame(tradeBatch(1, 200, tradeEvent("BTC", true)));
@@ -1872,6 +2055,8 @@ public class P2pStreamingServiceTest {
       assertCursor(service.getTradeCursor(), 200, 1);
       assertTradeIds(trades, "p2p:trades:200:1:0");
       assertEquals(P2pStreamingService.Readiness.CATCHING_UP, service.getReadiness());
+      assertEquals("Stale decoded/malformed callbacks cannot log dispatch", 1, logs.list.stream()
+          .filter(event -> event.getFormattedMessage().contains("stage=trade_dispatch ")).count());
       service.frame(tradeBatch(1, 200, tradeEvent("BTC", true)));
       service.frame(tradeBatch(2, 200, tradeEvent("BTC", false)));
       service.frame(SyntheticWire.status(3, 1, 200, 0));
@@ -1880,7 +2065,22 @@ public class P2pStreamingServiceTest {
       assertCursor(service.getTradeCursor(), 200, 2);
       assertTradeIds(trades, "p2p:trades:200:1:0", "p2p:trades:200:2:0");
       assertEquals(P2pStreamingService.Readiness.LIVE, service.getReadiness());
-    } finally { service.stop(); }
+      List<ILoggingEvent> dispatchLogs = logs.list.stream()
+          .filter(event -> event.getFormattedMessage().contains("stage=trade_dispatch "))
+          .collect(Collectors.toList());
+      assertEquals("Same-height replay is not a new dispatch", 2, dispatchLogs.size());
+      assertTrue(dispatchLogs.get(0).getFormattedMessage().startsWith(
+          "P2P stage=trade_dispatch generation=" + oldGeneration
+              + " readiness=CATCHING_UP coin=BTC id=p2p:trades:200:1:0 event_us=123456789 "));
+      assertTrue(dispatchLogs.get(1).getFormattedMessage().startsWith(
+          "P2P stage=trade_dispatch generation=" + replacement
+              + " readiness=CATCHING_UP coin=BTC id=p2p:trades:200:2:0 event_us=123456789 "));
+    } finally {
+      logger.detachAppender(logs);
+      logger.setLevel(previousLevel);
+      logs.stop();
+      service.stop();
+    }
   }
 
   @Test(timeout = 10000) public void disconnectDuringTradeDispatchDropsQueuedAndRemainingEventsWithoutCursorCommit() throws Exception {

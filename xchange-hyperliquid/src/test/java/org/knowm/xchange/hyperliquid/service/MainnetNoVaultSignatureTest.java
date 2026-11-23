@@ -15,7 +15,9 @@ import static org.mockito.Mockito.when;
  */
 public class MainnetNoVaultSignatureTest {
 
-    private static final String TEST_PRIVATE_KEY = "";
+    // Public, deterministic signing-only fixture; never use with a live transport.
+    private static final String TEST_PRIVATE_KEY =
+        "0x0000000000000000000000000000000000000000000000000000000000000001";
     private static final long FIXED_NONCE = 1759255552068L;
 
     @Test

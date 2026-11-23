@@ -15,8 +15,10 @@ import static org.mockito.Mockito.when;
  */
 public class RequestBodyComparisonTest {
 
-    private static final String TEST_PRIVATE_KEY = "";
-    private static final String TEST_VAULT_ADDRESS = "";
+    // Public, deterministic signing-only fixture; never use with a live transport.
+    private static final String TEST_PRIVATE_KEY =
+        "0x0000000000000000000000000000000000000000000000000000000000000001";
+    private static final String TEST_VAULT_ADDRESS = "0x0000000000000000000000000000000000000002";
 
     @Test
     public void testRequestBodyStructure() throws Exception {

@@ -21,6 +21,7 @@ import org.knowm.xchange.dto.trade.UserTrade;
 import org.knowm.xchange.exceptions.ExchangeException;
 import org.knowm.xchange.hyperliquid.HyperliquidAdapters;
 import org.knowm.xchange.hyperliquid.HyperliquidAuthenticated;
+import org.knowm.xchange.hyperliquid.HyperliquidInfo;
 import org.knowm.xchange.hyperliquid.dto.Cloid;
 import org.knowm.xchange.hyperliquid.dto.trade.TimeInForce;
 import org.knowm.xchange.hyperliquid.service.HyperliquidAuth;
@@ -31,6 +32,7 @@ import si.mazi.rescu.SynchronizedValueFactory;
 import org.knowm.xchange.utils.nonce.AtomicLongIncrementalTime2014NonceFactory;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.LinkedHashMap;
@@ -51,6 +53,7 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
 
     private final HyperliquidStreamingService service;
     private final HyperliquidAuth hyperliquidAuth;
+    private final HyperliquidInfo hyperliquidInfo;
     private final int responseTimeout;
     private final ObjectMapper mapper = StreamingObjectMapperHelper.getObjectMapper();
     // Keep every signed-request field without changing shared subscriptions or legacy placement.
@@ -72,7 +75,7 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
             HyperliquidStreamingService service,
             HyperliquidAuth hyperliquidAuth,
             org.knowm.xchange.hyperliquid.service.HyperliquidMetadataLoader metadataLoader) {
-        this(service, hyperliquidAuth, metadataLoader, 5000);
+        this(service, hyperliquidAuth, metadataLoader, null, 5000);
     }
 
     HyperliquidStreamingTradeService(
@@ -80,9 +83,27 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
             HyperliquidAuth hyperliquidAuth,
             org.knowm.xchange.hyperliquid.service.HyperliquidMetadataLoader metadataLoader,
             int responseTimeout) {
+        this(service, hyperliquidAuth, metadataLoader, null, responseTimeout);
+    }
+
+    public HyperliquidStreamingTradeService(
+            HyperliquidStreamingService service,
+            HyperliquidAuth hyperliquidAuth,
+            org.knowm.xchange.hyperliquid.service.HyperliquidMetadataLoader metadataLoader,
+            HyperliquidInfo hyperliquidInfo) {
+        this(service, hyperliquidAuth, metadataLoader, hyperliquidInfo, 5000);
+    }
+
+    HyperliquidStreamingTradeService(
+            HyperliquidStreamingService service,
+            HyperliquidAuth hyperliquidAuth,
+            org.knowm.xchange.hyperliquid.service.HyperliquidMetadataLoader metadataLoader,
+            HyperliquidInfo hyperliquidInfo,
+            int responseTimeout) {
         this.service = service;
         this.hyperliquidAuth = hyperliquidAuth;
         this.metadataLoader = metadataLoader;
+        this.hyperliquidInfo = hyperliquidInfo;
         this.responseTimeout = responseTimeout;
     }
 
@@ -96,15 +117,31 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
     @Override
     public String placeLimitOrder(LimitOrder limitOrder) throws Exception {
         // Convert XChange instrument to Hyperliquid coin symbol
-        String coin = HyperliquidAdapters.adaptInstrumentToCoin(limitOrder.getInstrument());
+        String coin = HyperliquidAdapters.adaptInstrumentToCoin(limitOrder.getInstrument(), metadataLoader);
+        if (!metadataLoader.getDex().isEmpty()) {
+            if (hyperliquidInfo == null) {
+                throw new IOException("Unresolved Hyperliquid account abstraction; builder order placement is disabled");
+            }
+            String owner = hyperliquidAuth.getVaultAddress() != null
+                    ? hyperliquidAuth.getVaultAddress() : hyperliquidAuth.getWalletAddress();
+            if (owner == null || owner.isEmpty()) {
+                throw new IOException("Wallet address not configured");
+            }
+            Map<String, Object> modeRequest = new LinkedHashMap<>();
+            modeRequest.put("type", "userAbstraction");
+            modeRequest.put("user", owner);
+            if (!"disabled".equals(hyperliquidInfo.queryPublic("application/json", modeRequest))) {
+                throw new IOException("Unsupported or unresolved Hyperliquid account abstraction; builder order placement is disabled");
+            }
+        }
 
         // Determine if buy or sell
         boolean isBuy = limitOrder.getType() == Order.OrderType.BID ||
                        limitOrder.getType() == Order.OrderType.EXIT_ASK;
 
         // Get order parameters
-        double size = limitOrder.getOriginalAmount().doubleValue();
-        double limitPx = limitOrder.getLimitPrice().doubleValue();
+        BigDecimal size = limitOrder.getOriginalAmount();
+        BigDecimal limitPx = limitOrder.getLimitPrice();
         boolean reduceOnly = limitOrder.getType() == Order.OrderType.EXIT_BID ||
                              limitOrder.getType() == Order.OrderType.EXIT_ASK;
 
@@ -130,7 +167,8 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
                 size,
                 reduceOnly,
                 orderType,
-                HyperliquidAdapters.adaptUserReferenceToCoid(userRef)
+                HyperliquidAdapters.adaptUserReferenceToCoid(userRef),
+                metadataLoader.getSzDecimals(coin)
         );
 
         Map<String, Object> action = HyperliquidAdapters.createOrderAction(
@@ -150,43 +188,38 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
         LOG.debug("Placing limit order via WebSocket: {} {} {} @ {}",
                 isBuy ? "BUY" : "SELL", size, coin, limitPx);
 
-        // Send via WebSocket and wait for response
-        @NonNull JsonNode response = service.subscribeSingle(
-                id,
-                mapper.writeValueAsString(message))
-            .timeout(responseTimeout, MILLISECONDS)
-            .blockingSingle();
+        // A lost acknowledgement is not an exchange rejection. Observe disconnect before
+        // sending and reuse the raw-action reconciliation contract; never replay the action.
+        Object nonce = payload.get("nonce");
+        Observable<JsonNode> disconnected = service.subscribeDisconnect().take(1)
+                .flatMap(ignored -> Observable.error(new IOException("Socket disconnected")));
+        @NonNull JsonNode response = Observable.ambArray(disconnected,
+                service.subscribeSingle(id, mapper.writeValueAsString(message)))
+                .take(1)
+                .timeout(responseTimeout, MILLISECONDS)
+                .onErrorResumeNext(error -> Observable.error(error instanceof NotConnectedException
+                        ? error : unknownActionOutcome(id, nonce, error)))
+                .blockingSingle();
 
-        String explicitError = explicitMutationError(response);
-        if (explicitError != null) {
-            ExchangeException failure = orderPlacementFailure(explicitError);
+        // Validate the complete single-action acknowledgement before either success or
+        // deterministic rejection can change caller-visible state.
+        JsonNode validated;
+        try {
+            validated = actionPayload(response, "order", id, nonce);
+        } catch (ExchangeException rejection) {
+            String explicitError = explicitMutationError(response);
+            ExchangeException failure = explicitError == null
+                    ? rejection : orderPlacementFailure(explicitError);
             if (failure.getClass() != ExchangeException.class) {
                 limitOrder.setOrderStatus(Order.OrderStatus.REJECTED);
             }
             throw failure;
         }
-
-        JsonNode data = response.path("data").path("response").path("payload")
-                .path("response").path("data");
-        JsonNode statuses = data.path("statuses");
-        if (statuses.isArray() && !statuses.isEmpty()) {
-            JsonNode status = statuses.get(0);
-
-            if (status.path("resting").hasNonNull("oid")) {
-                String orderId = status.path("resting").get("oid").asText();
-                LOG.info("Order placed successfully: {}", orderId);
-                return orderId;
-            }
-
-            if (status.path("filled").hasNonNull("oid")) {
-                String orderId = status.path("filled").get("oid").asText();
-                LOG.info("Order immediately filled: {}", orderId);
-                return orderId;
-            }
-        }
-
-        LOG.error("Unexpected response format: {}", response);
-        throw new IOException("Unexpected response format from exchange");
+        JsonNode status = validated.path("response").path("data").path("statuses").get(0);
+        boolean resting = status.has("resting");
+        String orderId = status.path(resting ? "resting" : "filled").path("oid").asText();
+        LOG.info(resting ? "Order placed successfully: {}" : "Order immediately filled: {}", orderId);
+        return orderId;
     }
 
     /**
@@ -203,7 +236,7 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
     public Observable<HyperliquidResponse<Map<String, Object>>> cancelOrderAction(
             HyperliquidCancelOrderParams params, Long expiresAfter) {
         return postAction(() -> HyperliquidTradeServiceRaw.createCancelAction(
-                getAssetIndex(params.getInstrument().getBase().toString()), params.getOrderId(),
+                getAssetIndex(HyperliquidAdapters.adaptInstrumentToCoin(params.getInstrument(), metadataLoader)), params.getOrderId(),
                 !params.getOrderId().matches("\\d+"), params.fastRequested, params.orderKind),
                 expiresAfter, "cancel")
                 .map(payload -> mapper.convertValue(payload,
@@ -225,9 +258,28 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
     public Observable<PlaceOrderResponse> modifyOrderAction(
             Object orderId, String name, boolean isBuy, double sz, double limitPx,
             Map<String, Object> orderType, boolean reduceOnly, Cloid cloid, Long expiresAfter) {
-        return postAction(() -> HyperliquidTradeServiceRaw.createModifyAction(
-                orderId, getAssetIndex(name), isBuy, sz, limitPx, orderType, reduceOnly, cloid),
-                expiresAfter, "order")
+        return postAction(() -> {
+            if (!metadataLoader.getDex().isEmpty()) {
+                if (hyperliquidInfo == null) {
+                    throw new IOException("Unresolved Hyperliquid account abstraction; builder order modification is disabled");
+                }
+                String owner = hyperliquidAuth.getVaultAddress() != null
+                        ? hyperliquidAuth.getVaultAddress() : hyperliquidAuth.getWalletAddress();
+                if (owner == null || owner.isEmpty()) {
+                    throw new IOException("Wallet address not configured");
+                }
+                Map<String, Object> modeRequest = new LinkedHashMap<>();
+                modeRequest.put("type", "userAbstraction");
+                modeRequest.put("user", owner);
+                if (!"disabled".equals(hyperliquidInfo.queryPublic("application/json", modeRequest))) {
+                    throw new IOException("Unsupported or unresolved Hyperliquid account abstraction; builder order modification is disabled");
+                }
+            }
+            return HyperliquidTradeServiceRaw.createModifyAction(
+                    orderId, getAssetIndex(name), isBuy, BigDecimal.valueOf(sz),
+                    BigDecimal.valueOf(limitPx), orderType, reduceOnly, cloid,
+                    metadataLoader.getSzDecimals(name));
+        }, expiresAfter, "order")
                 .map(payload -> mapper.treeToValue(payload, PlaceOrderResponse.class));
     }
 
@@ -238,8 +290,72 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
             if (!service.isSocketOpen()) {
                 return Observable.error(new NotConnectedException());
             }
+            Map<String, Object> action = buildAction.call();
+            if (!metadataLoader.getDex().isEmpty()) {
+                // A selected asset alone does not establish ownership of the referenced order.
+                // Resolve against the owner-wide status endpoint before issuing any nonce.
+                if (hyperliquidInfo == null) {
+                    throw new IOException("Unresolved Hyperliquid builder order ownership");
+                }
+                String owner = hyperliquidAuth.getVaultAddress() != null
+                        ? hyperliquidAuth.getVaultAddress() : hyperliquidAuth.getWalletAddress();
+                if (owner == null || owner.isEmpty()) {
+                    throw new IOException("Wallet address not configured");
+                }
+                JsonNode wire = mapper.valueToTree(action);
+                String actionType = wire.path("type").asText();
+                JsonNode requestedId;
+                JsonNode requestedAsset;
+                if ("modify".equals(actionType)) {
+                    requestedId = wire.path("oid");
+                    requestedAsset = wire.path("order").path("a");
+                } else if ("cancel".equals(actionType) || "cancelByCloid".equals(actionType)) {
+                    boolean byCloid = "cancelByCloid".equals(actionType);
+                    JsonNode cancellation = wire.path("cancels").path(0);
+                    requestedId = cancellation.path(byCloid ? "cloid" : "o");
+                    requestedAsset = cancellation.path(byCloid ? "asset" : "a");
+                } else {
+                    throw new IOException("Unsupported Hyperliquid builder ownership action");
+                }
+                boolean byCloid = requestedId.isTextual() && requestedId.asText().startsWith("0x");
+                Object lookupId;
+                if (byCloid) {
+                    lookupId = Cloid.fromStr(requestedId.asText()).toRaw();
+                } else if ((requestedId.isIntegralNumber() && requestedId.canConvertToLong())
+                        || (requestedId.isTextual() && requestedId.asText().matches("\\d+"))) {
+                    long oid = Long.parseLong(requestedId.asText());
+                    if (oid < 0) {
+                        throw new IOException("Invalid Hyperliquid order identity");
+                    }
+                    lookupId = oid;
+                } else {
+                    throw new IOException("Invalid Hyperliquid order identity");
+                }
+                Map<String, Object> statusRequest = new LinkedHashMap<>();
+                statusRequest.put("type", "orderStatus");
+                statusRequest.put("user", owner);
+                statusRequest.put("oid", lookupId);
+                JsonNode status = mapper.valueToTree(
+                        hyperliquidInfo.queryPublic("application/json", statusRequest));
+                JsonNode ownedOrder = status.path("order").path("order");
+                JsonNode ownedId = ownedOrder.path("oid");
+                JsonNode ownedCoin = ownedOrder.path("coin");
+                if (!"order".equals(status.path("status").asText())
+                        || !ownedCoin.isTextual() || !ownedId.isIntegralNumber()
+                        || !ownedId.canConvertToLong() || ownedId.asLong() < 0
+                        || !requestedAsset.isIntegralNumber() || !requestedAsset.canConvertToInt()
+                        || (byCloid ? !lookupId.equals(ownedOrder.path("cloid").asText())
+                                : ((Long) lookupId).longValue() != ownedId.asLong())) {
+                    throw new IOException("Unresolved or mismatched Hyperliquid builder order ownership");
+                }
+                String ownedWireCoin = metadataLoader.getWireCoin(ownedCoin.asText());
+                if (!ownedWireCoin.equals(ownedCoin.asText())
+                        || metadataLoader.getAssetIndex(ownedWireCoin) != requestedAsset.asInt()) {
+                    throw new IOException("Hyperliquid builder order ownership identity mismatch");
+                }
+            }
             Map<String, Object> payload =
-                    hyperliquidAuth.createSignedActionRequest(buildAction.call(), expiresAfter);
+                    hyperliquidAuth.createSignedActionRequest(action, expiresAfter);
             Long id = requestIdFactory.createValue();
             Object nonce = payload.get("nonce");
             String message = actionMapper.writeValueAsString(new HyperliquidPostMessage(
@@ -265,19 +381,31 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
                 throw HyperliquidAdapters.adaptError("Action failed: ", error);
             }
         }
-        String error = explicitMutationError(response);
-        if (error != null) {
-            throw HyperliquidAdapters.adaptError("Action failed: ", error);
+        if (!"action".equals(envelope.path("type").asText())) {
+            throw unknownActionOutcome(id, nonce, null);
         }
         JsonNode payload = envelope.path("payload");
+        if ("err".equals(payload.path("status").asText())) {
+            String error = explicitText(payload.get("response"));
+            if (error != null) {
+                throw HyperliquidAdapters.adaptError("Action failed: ", error);
+            }
+            throw unknownActionOutcome(id, nonce, null);
+        }
         JsonNode statuses = payload.path("response").path("data").path("statuses");
-        if (!"action".equals(envelope.path("type").asText())
-                || !"ok".equals(payload.path("status").asText())
+        if (!"ok".equals(payload.path("status").asText())
                 || !expectedType.equals(payload.path("response").path("type").asText())
                 || !statuses.isArray() || statuses.size() != 1) {
             throw unknownActionOutcome(id, nonce, null);
         }
         JsonNode status = statuses.get(0);
+        if (status.isObject() && status.size() == 1 && status.has("error")) {
+            String error = explicitText(status.get("error"));
+            if (error != null) {
+                throw HyperliquidAdapters.adaptError("Action failed: ", error);
+            }
+            throw unknownActionOutcome(id, nonce, null);
+        }
         if ("cancel".equals(expectedType)) {
             if (!"success".equals(status.asText())) {
                 String statusError = explicitText(status);
@@ -287,6 +415,10 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
                 throw unknownActionOutcome(id, nonce, null);
             }
         } else {
+            if (!status.isObject() || status.size() != 1
+                    || (!status.has("resting") && !status.has("filled"))) {
+                throw unknownActionOutcome(id, nonce, null);
+            }
             JsonNode orderId = status.has("resting")
                     ? status.path("resting").path("oid") : status.path("filled").path("oid");
             if (!orderId.isIntegralNumber() || !orderId.canConvertToLong() || orderId.asLong() < 0) {
@@ -302,7 +434,11 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
     }
 
     private String explicitMutationError(JsonNode response) {
-        JsonNode responsePayload = response.path("data").path("response").path("payload");
+        JsonNode envelope = response.path("data").path("response");
+        if ("error".equals(envelope.path("type").asText())) {
+            return explicitText(envelope.get("payload"));
+        }
+        JsonNode responsePayload = envelope.path("payload");
         if ("err".equals(responsePayload.path("status").asText())) {
             return explicitText(responsePayload.get("response"));
         }
@@ -339,10 +475,18 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
      */
     @Override
     public Observable<Order> getOrderChanges(Instrument instrument, Object... args) {
-        String channelId = USER_ORDERS + "." + hyperliquidAuth.getWalletAddress().toLowerCase();
-
-        return service
-            .subscribeChannel(channelId)
+        return Observable.defer(() -> {
+            if (instrument != null) {
+                HyperliquidAdapters.adaptInstrumentToCoin(instrument, metadataLoader);
+            }
+            String owner = hyperliquidAuth.getVaultAddress() != null
+                    ? hyperliquidAuth.getVaultAddress() : hyperliquidAuth.getWalletAddress();
+            if (owner == null || owner.isEmpty()) {
+                return Observable.error(new IOException("Wallet address not configured"));
+            }
+            String channelId = USER_ORDERS + "." + owner.toLowerCase(java.util.Locale.ROOT);
+            return service.subscribeChannel(channelId);
+        })
             .doOnError(error -> {
                 LOG.error("Error in order changes subscription", error);
             })
@@ -379,13 +523,19 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
 
         for (JsonNode fill : fills) {
             try {
-                // Convert to Hyperliquid Order DTO
+                // Establish namespace before decoding unrelated owners' economic fields.
+                JsonNode coinNode = fill.path("coin");
+                if (!coinNode.isTextual()
+                        || !coinNode.textValue().matches("[^\\s:/]+(?::[^\\s:/]+)?")) {
+                    throw new IOException("Missing or malformed Hyperliquid fill order identity");
+                }
+                String coin = coinNode.textValue();
+                String dex = metadataLoader.getDex();
+                if (dex.isEmpty() ? coin.indexOf(':') >= 0 : !coin.startsWith(dex + ":")) continue;
                 org.knowm.xchange.hyperliquid.dto.trade.Order hyperliquidOrder =
                     mapper.treeToValue(fill,
                         org.knowm.xchange.hyperliquid.dto.trade.Order.class);
-
-                // Convert to XChange Order
-                Order order = HyperliquidAdapters.adaptOrder(hyperliquidOrder);
+                Order order = HyperliquidAdapters.adaptOrder(hyperliquidOrder, metadataLoader);
 
                 // Filter by instrument if specified
                 if (filterInstrument == null ||
@@ -393,7 +543,7 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
                     orders.add(order);
                 }
             } catch (Exception e) {
-                LOG.error("Error parsing fill update", e);
+                throw new ExchangeException("Malformed Hyperliquid fill order update", e);
             }
         }
 
@@ -410,16 +560,25 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
             if (orderNode.has("order")) {
 
                 try {
-                    // Convert to Hyperliquid Order DTO
+                    // Only a well-formed identity can safely exclude a foreign row.
+                    JsonNode coinNode = orderNode.path("order").path("coin");
+                    if (!coinNode.isTextual()
+                            || !coinNode.textValue().matches("[^\\s:/]+(?::[^\\s:/]+)?")) {
+                        throw new IOException("Missing or malformed Hyperliquid order identity");
+                    }
+                    String coin = coinNode.textValue();
+                    String dex = metadataLoader.getDex();
+                    if (dex.isEmpty() ? coin.indexOf(':') >= 0 : !coin.startsWith(dex + ":")) continue;
                     org.knowm.xchange.hyperliquid.dto.trade.Order hyperliquidOrder =
                             mapper.treeToValue(orderNode.get("order"),
                                     org.knowm.xchange.hyperliquid.dto.trade.Order.class);
-
-                    // Convert to XChange Order using the status update timestamp when present.
+                    // Keep event time as well as the selected full instrument identity.
                     Date statusTimestamp = orderNode.hasNonNull("statusTimestamp")
                             ? new Date(orderNode.get("statusTimestamp").asLong())
-                            : null;
-                    Order order = HyperliquidAdapters.adaptOrder(hyperliquidOrder, statusTimestamp);
+                            : new Date(hyperliquidOrder.getTimestamp());
+                    Order order = LimitOrder.Builder.from(
+                            HyperliquidAdapters.adaptOrder(hyperliquidOrder, metadataLoader))
+                            .timestamp(statusTimestamp).build();
                     if (orderNode.has("status")) {
                         Order.OrderStatus status = HyperliquidAdapters.adaptOrderStatus(orderNode.get("status").asText());
                         order.setOrderStatus(status);
@@ -430,7 +589,7 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
                         orderList.add(order);
                     }
                 } catch (Exception e) {
-                    LOG.error("Error parsing order update", e);
+                    throw new ExchangeException("Malformed Hyperliquid order update", e);
                 }
 
             }
@@ -450,10 +609,18 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
      */
     @Override
     public Observable<UserTrade> getUserTrades(Instrument instrument, Object... args) {
-        String channelId = USER_FILLS + "." + hyperliquidAuth.getWalletAddress().toLowerCase();
-
-        return service
-            .subscribeChannel(channelId)
+        return Observable.defer(() -> {
+            if (instrument != null) {
+                HyperliquidAdapters.adaptInstrumentToCoin(instrument, metadataLoader);
+            }
+            String owner = hyperliquidAuth.getVaultAddress() != null
+                    ? hyperliquidAuth.getVaultAddress() : hyperliquidAuth.getWalletAddress();
+            if (owner == null || owner.isEmpty()) {
+                return Observable.error(new IOException("Wallet address not configured"));
+            }
+            String channelId = USER_FILLS + "." + owner.toLowerCase(java.util.Locale.ROOT);
+            return service.subscribeChannel(channelId);
+        })
             .doOnError(error -> {
                 LOG.error("Error in user fills subscription", error);
             })
@@ -481,13 +648,19 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
 
         for (JsonNode fillNode : fills) {
             try {
-                // Convert to Hyperliquid Fill DTO
+                // Namespace isolation precedes typed decoding, but never guesses identity.
+                JsonNode coinNode = fillNode.path("coin");
+                if (!coinNode.isTextual()
+                        || !coinNode.textValue().matches("[^\\s:/]+(?::[^\\s:/]+)?")) {
+                    throw new IOException("Missing or malformed Hyperliquid fill identity");
+                }
+                String coin = coinNode.textValue();
+                String dex = metadataLoader.getDex();
+                if (dex.isEmpty() ? coin.indexOf(':') >= 0 : !coin.startsWith(dex + ":")) continue;
                 org.knowm.xchange.hyperliquid.dto.trade.Fill hyperliquidFill =
                     mapper.treeToValue(fillNode,
                         org.knowm.xchange.hyperliquid.dto.trade.Fill.class);
-
-                // Convert to XChange UserTrade
-                UserTrade userTrade = HyperliquidAdapters.adaptUserTrade(hyperliquidFill);
+                UserTrade userTrade = HyperliquidAdapters.adaptUserTrade(hyperliquidFill, metadataLoader);
 
                 // Filter by instrument if specified
                 if (filterInstrument == null ||
@@ -495,7 +668,7 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
                     userTrades.add(userTrade);
                 }
             } catch (Exception e) {
-                LOG.error("Error parsing fill", e);
+                throw new ExchangeException("Malformed Hyperliquid fill update", e);
             }
         }
 

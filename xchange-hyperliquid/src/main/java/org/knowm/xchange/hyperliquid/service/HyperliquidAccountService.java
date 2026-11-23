@@ -8,7 +8,8 @@ import org.knowm.xchange.hyperliquid.dto.account.HyperliquidClearinghouseState;
 import org.knowm.xchange.service.account.AccountService;
 
 import java.io.IOException;
-import java.util.Collections;
+import java.util.Locale;
+import org.knowm.xchange.currency.Currency;
 import java.util.Date;
 
 /**
@@ -34,17 +35,10 @@ public class HyperliquidAccountService extends HyperliquidAccountServiceRaw impl
      */
     @Override
     public AccountInfo getAccountInfo() throws IOException {
-        HyperliquidClearinghouseState state = getClearinghouseState();
-
-        Wallet wallet = HyperliquidAdapters.adaptWallet(state);
-
-        // Get timestamp from state
-        Date timestamp = state.getTime() != null ? new Date(state.getTime()) : new Date();
-
-        return new AccountInfo(
-                timestamp,
-                wallet != null ? wallet : new Wallet.Builder().id("perpetuals").balances(Collections.emptyList()).build()
-        );
+        Object vault = exchange.getExchangeSpecification().getExchangeSpecificParametersItem("vault");
+        String owner = (String) (vault != null ? vault
+                : exchange.getExchangeSpecification().getExchangeSpecificParametersItem("wallet"));
+        return getAccountInfo(owner);
     }
 
     /**
@@ -58,15 +52,19 @@ public class HyperliquidAccountService extends HyperliquidAccountServiceRaw impl
      */
     public AccountInfo getAccountInfo(String walletAddress) throws IOException {
         HyperliquidClearinghouseState state = getClearinghouseState(walletAddress);
-
-        Wallet wallet = HyperliquidAdapters.adaptWallet(state);
-
-        // Get timestamp from state
+        Currency collateral = metadataLoader.getCollateralCurrency();
+        String walletId = "hyperliquid:" + walletAddress.toLowerCase(Locale.ROOT) + ":perp:"
+                + (metadataLoader.getDex().isEmpty() ? "native" : metadataLoader.getDex())
+                + ":" + collateral.getCurrencyCode();
+        Wallet wallet;
+        try {
+            // Keep the legacy native USD balance convention, but identify the actual USDC pool.
+            wallet = HyperliquidAdapters.adaptWallet(state,
+                    metadataLoader.getDex().isEmpty() ? Currency.USD : collateral, walletId);
+        } catch (IllegalArgumentException exception) {
+            throw new IOException("Malformed Hyperliquid account balance response", exception);
+        }
         Date timestamp = state.getTime() != null ? new Date(state.getTime()) : new Date();
-
-        return new AccountInfo(
-                timestamp,
-                wallet != null ? wallet : new Wallet.Builder().id("perpetuals").balances(Collections.emptyList()).build()
-        );
+        return new AccountInfo(timestamp, wallet);
     }
 }

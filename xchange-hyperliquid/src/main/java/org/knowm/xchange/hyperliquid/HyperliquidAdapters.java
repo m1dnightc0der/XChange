@@ -24,6 +24,9 @@ import org.knowm.xchange.exceptions.ExchangeException;
 import org.knowm.xchange.exceptions.NonceException;
 import org.knowm.xchange.instrument.Instrument;
 
+import org.knowm.xchange.hyperliquid.service.HyperliquidMetadataLoader;
+
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.util.*;
 import java.util.stream.Collectors;
@@ -56,6 +59,34 @@ public class HyperliquidAdapters {
             return instrument.getBase().getCurrencyCode() + "-" + instrument.getCounter().getCurrencyCode();
         }
 
+    }
+
+    /** Resolve a scoped perpetual without sending Currency-normalized text to the venue. */
+    public static String adaptInstrumentToCoin(
+            Instrument instrument, HyperliquidMetadataLoader metadataLoader) throws IOException {
+        // Legacy native trading/cancellation callers use CurrencyPair for perpetuals.
+        // Builder contracts require their qualified FuturesContract identity.
+        if (!(instrument instanceof FuturesContract)
+                && !(metadataLoader.getDex().isEmpty() && instrument instanceof CurrencyPair)) {
+            throw new IllegalArgumentException("Hyperliquid perpetual instrument required");
+        }
+        String coin = metadataLoader.getWireCoin(instrument.getBase().getCurrencyCode());
+        if (!metadataLoader.getDex().isEmpty()
+                && !metadataLoader.getCollateralCurrency().equals(instrument.getCounter())) {
+            throw new IllegalArgumentException("Instrument counter differs from DEX collateral");
+        }
+        return coin;
+    }
+
+    /** Resolve inbound identity using selected metadata; preserve native USD representation. */
+    public static Instrument adaptInstrument(
+            String instrumentName, HyperliquidMetadataLoader metadataLoader) throws IOException {
+        String coin = metadataLoader.getWireCoin(instrumentName);
+        return metadataLoader.getDex().isEmpty()
+                ? adaptInstrument(coin)
+                : new FuturesContract(
+                        new CurrencyPair(Currency.getInstance(coin), metadataLoader.getCollateralCurrency()),
+                        "PERPETUAL");
     }
 
     /**
@@ -189,6 +220,43 @@ public class HyperliquidAdapters {
         return builder.build();
     }
 
+    /** Adapt one explicitly owned order; never relabel a foreign order into this scope. */
+    public static Order adaptOrder(
+            org.knowm.xchange.hyperliquid.dto.trade.Order order,
+            HyperliquidMetadataLoader metadataLoader) throws IOException {
+        Instrument instrument = adaptInstrument(order.getCoin(), metadataLoader);
+        return new LimitOrder.Builder(adapt(order.getSide()), instrument)
+                .limitPrice(order.getPrice())
+                .id(order.getOid())
+                .userReference(Cloid.toMinimalHexString(order.getCloid()))
+                .timestamp(new Date(order.getTimestamp()))
+                .averagePrice(order.getPrice())
+                .originalAmount(order.getOrigSz())
+                .cumulativeAmount(order.getOrigSz().subtract(order.getSz()))
+                .build();
+    }
+
+    /** Account snapshots may include other DEXs; only the selected namespace is exposed. */
+    public static OpenOrders adaptOpenOrders(
+            List<org.knowm.xchange.hyperliquid.dto.trade.Order> orders,
+            HyperliquidMetadataLoader metadataLoader) throws IOException {
+        if (orders == null) {
+            throw new IOException("Missing Hyperliquid open orders response");
+        }
+        List<LimitOrder> selected = new ArrayList<>();
+        String dex = metadataLoader.getDex();
+        for (org.knowm.xchange.hyperliquid.dto.trade.Order order : orders) {
+            if (order == null || order.getCoin() == null) {
+                throw new IOException("Malformed Hyperliquid open order");
+            }
+            String coin = order.getCoin();
+            if (dex.isEmpty() ? coin.indexOf(':') < 0 : coin.startsWith(dex + ":")) {
+                selected.add((LimitOrder) adaptOrder(order, metadataLoader));
+            }
+        }
+        return new OpenOrders(selected);
+    }
+
     public static OpenOrders adaptOpenOrders(List<org.knowm.xchange.hyperliquid.dto.trade.Order> orders) {
         List<LimitOrder> limitOrders = new ArrayList<>();
         List<Order> otherOrders = new ArrayList<>();
@@ -300,6 +368,45 @@ public class HyperliquidAdapters {
             orderWire.put("c", cloid.toRaw());
         }
 
+        return orderWire;
+    }
+
+    /** Validate and serialize exact perpetual decimals without economic rounding. */
+    public static Map<String, Object> createOrderWire(
+            int assetIndex,
+            boolean isBuy,
+            BigDecimal limitPx,
+            BigDecimal size,
+            boolean reduceOnly,
+            Map<String, Object> orderType,
+            Cloid cloid,
+            int szDecimals) {
+        if (szDecimals < 0 || szDecimals > 6) {
+            throw new IllegalArgumentException("Invalid Hyperliquid perpetual size precision");
+        }
+        if (limitPx == null || size == null || limitPx.signum() <= 0 || size.signum() <= 0) {
+            throw new IllegalArgumentException("Hyperliquid price and size must be positive");
+        }
+        BigDecimal price = limitPx.stripTrailingZeros();
+        BigDecimal quantity = size.stripTrailingZeros();
+        if (quantity.scale() > szDecimals) {
+            throw new IllegalArgumentException("Hyperliquid size exceeds instrument precision");
+        }
+        if (price.scale() > 6 - szDecimals
+                || (price.scale() > 0 && price.precision() > 5)) {
+            throw new IllegalArgumentException("Hyperliquid price exceeds instrument precision");
+        }
+
+        Map<String, Object> orderWire = new LinkedHashMap<>();
+        orderWire.put("a", assetIndex);
+        orderWire.put("b", isBuy);
+        orderWire.put("p", price.toPlainString());
+        orderWire.put("s", quantity.toPlainString());
+        orderWire.put("r", reduceOnly);
+        orderWire.put("t", orderType);
+        if (cloid != null) {
+            orderWire.put("c", cloid.toRaw());
+        }
         return orderWire;
     }
 
@@ -534,6 +641,38 @@ public class HyperliquidAdapters {
                 .collect(Collectors.toList());
     }
 
+    /** Preserve exchange fill identity and fee denomination in the selected instrument namespace. */
+    public static org.knowm.xchange.dto.trade.UserTrade adaptUserTrade(
+            org.knowm.xchange.hyperliquid.dto.trade.Fill fill,
+            HyperliquidMetadataLoader metadataLoader) throws IOException {
+        if (fill == null || fill.getCoin() == null) {
+            throw new IOException("Missing Hyperliquid fill identity");
+        }
+        Instrument instrument = adaptInstrument(fill.getCoin(), metadataLoader);
+        return org.knowm.xchange.dto.trade.UserTrade.Builder.from(adaptUserTrade(fill))
+                .instrument(instrument).build();
+    }
+
+    public static List<org.knowm.xchange.dto.trade.UserTrade> adaptUserTrades(
+            List<org.knowm.xchange.hyperliquid.dto.trade.Fill> fills,
+            HyperliquidMetadataLoader metadataLoader) throws IOException {
+        if (fills == null) {
+            throw new IOException("Missing Hyperliquid fills response");
+        }
+        List<org.knowm.xchange.dto.trade.UserTrade> selected = new ArrayList<>();
+        String dex = metadataLoader.getDex();
+        for (org.knowm.xchange.hyperliquid.dto.trade.Fill fill : fills) {
+            if (fill == null || fill.getCoin() == null) {
+                throw new IOException("Malformed Hyperliquid fill identity");
+            }
+            String coin = fill.getCoin();
+            if (dex.isEmpty() ? coin.indexOf(':') < 0 : coin.startsWith(dex + ":")) {
+                selected.add(adaptUserTrade(fill, metadataLoader));
+            }
+        }
+        return selected;
+    }
+
     // ========== Account Info Adapters ==========
 
     /**
@@ -578,6 +717,58 @@ public class HyperliquidAdapters {
                 .features(Collections.singleton(Wallet.WalletFeature.FUTURES_TRADING))
                 .mmr(mmr)
                 .build();
+    }
+
+    /** Adapt a verified independent collateral pool without inventing missing balances. */
+    public static Wallet adaptWallet(
+            HyperliquidClearinghouseState state, Currency collateral, String walletId) {
+        if (state == null || state.getMarginSummary() == null || collateral == null
+                || walletId == null || walletId.isEmpty()
+                || state.getMarginSummary().getAccountValue() == null
+                || state.getMarginSummary().getTotalMarginUsed() == null
+                || state.getWithdrawable() == null) {
+            throw new IllegalArgumentException("Missing Hyperliquid collateral balance fields");
+        }
+        Wallet legacy = adaptWallet(state);
+        Balance balance = new Balance(collateral,
+                new BigDecimal(state.getMarginSummary().getAccountValue()),
+                new BigDecimal(state.getWithdrawable()),
+                new BigDecimal(state.getMarginSummary().getTotalMarginUsed()));
+        return new Wallet.Builder().id(walletId).name(walletId)
+                .balances(Collections.singletonList(balance))
+                .features(legacy.getFeatures()).mmr(legacy.getMmr()).build();
+    }
+
+    /** Namespace-safe position snapshots; unknown instruments inside this namespace fail closed. */
+    public static Collection<OpenPosition> adaptOpenPositions(
+            HyperliquidClearinghouseState state, HyperliquidMetadataLoader metadataLoader)
+            throws IOException {
+        if (state == null || state.getAssetPositions() == null) {
+            throw new IOException("Missing Hyperliquid positions response");
+        }
+        List<OpenPosition> selected = new ArrayList<>();
+        String dex = metadataLoader.getDex();
+        for (HyperliquidAssetPosition position : state.getAssetPositions()) {
+            if (position == null || position.getPosition() == null
+                    || position.getPosition().getCoin() == null) {
+                throw new IOException("Malformed Hyperliquid position");
+            }
+            String coin = position.getPosition().getCoin();
+            if (dex.isEmpty() ? coin.indexOf(':') < 0 : coin.startsWith(dex + ":")) {
+                selected.add(adaptOpenPosition(position, metadataLoader));
+            }
+        }
+        return selected;
+    }
+
+    public static OpenPosition adaptOpenPosition(
+            HyperliquidAssetPosition position, HyperliquidMetadataLoader metadataLoader)
+            throws IOException {
+        if (position == null || position.getPosition() == null) {
+            throw new IOException("Missing Hyperliquid position");
+        }
+        Instrument instrument = adaptInstrument(position.getPosition().getCoin(), metadataLoader);
+        return OpenPosition.Builder.from(adaptOpenPosition(position)).instrument(instrument).build();
     }
 
     /**

@@ -12,6 +12,17 @@ public class HyperliquidMeta {
     @JsonProperty("universe")
     private List<AssetInfo> universe;
 
+    @JsonProperty("collateralToken")
+    private Integer collateralToken;
+
+    public Integer getCollateralToken() {
+        return collateralToken;
+    }
+
+    public void setCollateralToken(Integer collateralToken) {
+        this.collateralToken = collateralToken;
+    }
+
     public List<AssetInfo> getUniverse() {
         return universe;
     }

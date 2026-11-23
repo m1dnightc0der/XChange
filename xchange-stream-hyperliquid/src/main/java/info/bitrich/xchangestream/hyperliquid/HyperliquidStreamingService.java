@@ -3,8 +3,10 @@ package info.bitrich.xchangestream.hyperliquid;
 import com.fasterxml.jackson.databind.JsonNode;
 import info.bitrich.xchangestream.hyperliquid.dto.HyperliquidPingMessage;
 import info.bitrich.xchangestream.hyperliquid.dto.HyperliquidSubscribeMessage;
+import info.bitrich.xchangestream.service.exception.NotConnectedException;
 import info.bitrich.xchangestream.service.netty.JsonNettyStreamingService;
 import info.bitrich.xchangestream.service.netty.WebSocketClientHandler;
+import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.http.websocketx.WebSocketClientHandshaker;
 import io.reactivex.rxjava3.core.Completable;
@@ -104,6 +106,51 @@ public class HyperliquidStreamingService extends JsonNettyStreamingService {
     }
 
     @Override
+    public Observable<JsonNode> subscribeSingle(Long id, String message) {
+        return Observable.create(emitter -> {
+            if (emitter.isDisposed()) {
+                return;
+            }
+            if (!isSocketOpen()) {
+                emitter.tryOnError(new NotConnectedException());
+                return;
+            }
+            String key = id.toString();
+            ObservableEmitter<JsonNode> serialized = emitter.serialize();
+            if (singles.putIfAbsent(key, serialized) != null) {
+                emitter.tryOnError(new IllegalStateException("Duplicate pending Hyperliquid request ID"));
+                return;
+            }
+            // A synchronous response or disconnect may arrive inside sendMessage itself.
+            // Linearize disposal and write admission on Netty's existing sendMessage monitor.
+            emitter.setCancellable(() -> {
+                synchronized (this) {
+                    singles.remove(key, serialized);
+                }
+            });
+            ChannelFuture write;
+            synchronized (this) {
+                // Disposal may have happened while this request waited for another send.
+                if (emitter.isDisposed()) {
+                    return;
+                }
+                write = sendMessage(message);
+            }
+            if (write == null) {
+                serialized.tryOnError(new IOException("Hyperliquid socket write was not accepted"));
+                return;
+            }
+            write.addListener(result -> {
+                if (!result.isSuccess()) {
+                    Throwable cause = result.cause();
+                    serialized.tryOnError(cause == null
+                            ? new IOException("Hyperliquid socket write failed") : cause);
+                }
+            });
+        });
+    }
+
+    @Override
     public void messageHandler(String message) {
         LOG.debug("Received message: {}", message);
         JsonNode jsonNode = null;
@@ -133,13 +180,12 @@ public class HyperliquidStreamingService extends JsonNettyStreamingService {
             handleMessage(jsonNode);
         } else if (jsonNode != null && jsonNode.has("channel") && jsonNode.get("channel").asText().equals("post") && jsonNode.has("data") && jsonNode.get("data").has("id")) {
             // Handle subscription responses
-            ObservableEmitter<JsonNode> emitter = singles.get(jsonNode.get("data").get("id").asText());
+            ObservableEmitter<JsonNode> emitter = singles.remove(jsonNode.get("data").get("id").asText());
             if (emitter == null) {
                 LOG.debug("No emitter for single {}.", jsonNode.get("data").get("id"));
                 return;
             }
             emitter.onNext(jsonNode);
-            singles.remove(jsonNode.get("data").get("id").asText());
             emitter.onComplete();
         } else if (jsonNode != null && !jsonNode.get("channel").asText().equals("pong")) {
             handleMessage(jsonNode);
@@ -173,15 +219,18 @@ public class HyperliquidStreamingService extends JsonNettyStreamingService {
                 channelName = message.get("channel").asText() + "." + message.get("data").get(0).get("coin").asText();
             } else if (message.has("channel") && message.has("data") && message.get("data").has("user")) {
                 // Handle user-specific channel messages (userFills, userEvents)
-                channelName = message.get("channel").asText() + "." + message.get("data").get("user").asText().toLowerCase();
+                channelName = message.get("channel").asText() + "." + message.get("data").get("user").asText().toLowerCase(Locale.ROOT);
             } else if (message.has("channel") && (message.get("channel").asText().equals("userEvents") || message.get("channel").asText().equals("userFills") || message.get("channel").asText().equals("orderUpdates"))) {
-                if(exchangeSpecification!=null && exchangeSpecification.getExchangeSpecificParameters().get("wallet")!=null) {
-                    channelName = message.get("channel").asText() + "."
-                            + exchangeSpecification.getExchangeSpecificParameters().get("wallet")
-                            .toString().toLowerCase(Locale.ROOT);
-                } else{
-                    channelName = message.get("channel").asText();
+                Object owner = null;
+                if (exchangeSpecification != null) {
+                    owner = exchangeSpecification.getExchangeSpecificParametersItem("vault");
+                    if (owner == null) {
+                        owner = exchangeSpecification.getExchangeSpecificParametersItem("wallet");
+                    }
                 }
+                channelName = owner == null ? message.get("channel").asText()
+                        : message.get("channel").asText() + "."
+                                + owner.toString().toLowerCase(Locale.ROOT);
             } else {
                 channelName = message.get("channel").asText();
             }

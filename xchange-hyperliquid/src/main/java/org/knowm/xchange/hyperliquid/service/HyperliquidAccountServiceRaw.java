@@ -26,9 +26,24 @@ public class HyperliquidAccountServiceRaw extends HyperliquidBaseService {
      * @throws IOException if an I/O error occurs
      */
     public HyperliquidClearinghouseState getClearinghouseState(String userAddress) throws IOException {
+        if (userAddress == null || userAddress.isEmpty()) {
+            throw new IllegalStateException("Wallet address not configured");
+        }
+        Map<String, Object> modeRequest = new HashMap<>();
+        modeRequest.put("type", "userAbstraction");
+        modeRequest.put("user", userAddress);
+        Object mode = hyperliquidInfo.queryPublic("application/json", modeRequest);
+        // Only explicit standard/manual mode has independent per-DEX collateral pools.
+        // 'default' is not proof of this mode. Unified/portfolio balances live in spot state;
+        // interpreting their per-DEX summaries as cash would duplicate the owner's collateral.
+        if (!"disabled".equals(mode)) {
+            throw new IOException("Unsupported or unresolved Hyperliquid account abstraction; "
+                    + "per-DEX balance interpretation is disabled");
+        }
         Map<String, Object> request = new HashMap<>();
         request.put("type", "clearinghouseState");
         request.put("user", userAddress);
+        request.put("dex", metadataLoader.getDex());
 
         return hyperliquidInfo.getClearinghouseState("application/json", request);
     }
