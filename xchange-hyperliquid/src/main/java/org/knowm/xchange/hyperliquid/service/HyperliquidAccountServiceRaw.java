@@ -29,16 +29,8 @@ public class HyperliquidAccountServiceRaw extends HyperliquidBaseService {
         if (userAddress == null || userAddress.isEmpty()) {
             throw new IllegalStateException("Wallet address not configured");
         }
-        Map<String, Object> modeRequest = new HashMap<>();
-        modeRequest.put("type", "userAbstraction");
-        modeRequest.put("user", userAddress);
-        Object mode = hyperliquidInfo.queryPublic("application/json", modeRequest);
-        // Only explicit standard/manual mode has independent per-DEX collateral pools.
-        // 'default' is not proof of this mode. Unified/portfolio balances live in spot state;
-        // interpreting their per-DEX summaries as cash would duplicate the owner's collateral.
-        if (!"disabled".equals(mode)) {
-            throw new IOException("Unsupported or unresolved Hyperliquid account abstraction; "
-                    + "per-DEX balance interpretation is disabled");
+        if (!"manual".equals(getMarginType())) {
+            throw new IOException("Unsupported Hyperliquid margintype for per-DEX account balances");
         }
         Map<String, Object> request = new HashMap<>();
         request.put("type", "clearinghouseState");
@@ -46,6 +38,17 @@ public class HyperliquidAccountServiceRaw extends HyperliquidBaseService {
         request.put("dex", metadataLoader.getDex());
 
         return hyperliquidInfo.getClearinghouseState("application/json", request);
+    }
+
+    /** Owner-wide unified cash and maintenance availability; no selected-DEX parameter. */
+    public Object getSpotClearinghouseState(String userAddress) throws IOException {
+        if (userAddress == null || userAddress.trim().isEmpty()) {
+            throw new IllegalStateException("Wallet address not configured");
+        }
+        Map<String, Object> request = new HashMap<>();
+        request.put("type", "spotClearinghouseState");
+        request.put("user", userAddress);
+        return hyperliquidInfo.queryPublic("application/json", request);
     }
 
     /**

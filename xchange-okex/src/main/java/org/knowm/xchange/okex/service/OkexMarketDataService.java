@@ -5,7 +5,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
 import org.knowm.xchange.client.ResilienceRegistries;
-import org.knowm.xchange.currency.CurrencyPair;
 import org.knowm.xchange.dto.marketdata.CandleStickData;
 import org.knowm.xchange.dto.marketdata.FundingRate;
 import org.knowm.xchange.dto.marketdata.OrderBook;
@@ -50,7 +49,7 @@ public class OkexMarketDataService extends OkexMarketDataServiceRaw implements M
   }
 
   @Override
-  public CandleStickData getCandleStickData(Instrument currencyPair, CandleStickDataParams params)
+  public CandleStickData getCandleStickData(Instrument instrument, CandleStickDataParams params)
       throws IOException {
 
     if (!(params instanceof DefaultCandleStickParam)) {
@@ -72,12 +71,12 @@ public class OkexMarketDataService extends OkexMarketDataServiceRaw implements M
 
     OkexResponse<List<OkexCandleStick>> historyCandle =
         getHistoryCandle(
-            OkexAdapters.adaptInstrument(currencyPair),
+            OkexAdapters.adaptInstrument(instrument),
             String.valueOf(defaultCandleStickParam.getEndDate().getTime()),
             String.valueOf(defaultCandleStickParam.getStartDate().getTime()),
             periodType.getFieldValue(),
             limit);
-    return OkexAdapters.adaptCandleStickData(historyCandle.getData(), (CurrencyPair) currencyPair);
+    return OkexAdapters.adaptCandleStickData(historyCandle.getData(), instrument);
   }
 
   @Override

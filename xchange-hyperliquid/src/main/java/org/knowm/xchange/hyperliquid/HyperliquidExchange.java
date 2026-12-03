@@ -1,8 +1,10 @@
 package org.knowm.xchange.hyperliquid;
 
+import java.io.IOException;
 import org.knowm.xchange.BaseExchange;
 import org.knowm.xchange.Exchange;
 import org.knowm.xchange.ExchangeSpecification;
+import org.knowm.xchange.exceptions.ExchangeException;
 import org.knowm.xchange.hyperliquid.service.HyperliquidAccountService;
 import org.knowm.xchange.hyperliquid.service.HyperliquidMarketDataService;
 import org.knowm.xchange.hyperliquid.service.HyperliquidTradeService;
@@ -24,6 +26,22 @@ public class HyperliquidExchange extends BaseExchange implements Exchange {
     this.marketDataService = new HyperliquidMarketDataService(this);
     this.tradeService = new HyperliquidTradeService(this);
     this.accountService = new HyperliquidAccountService(this);
+
+    String owner = (String) exchangeSpecification.getExchangeSpecificParametersItem("vault");
+    if (owner == null) {
+      owner = (String) exchangeSpecification.getExchangeSpecificParametersItem("wallet");
+    }
+    String dex = (String) exchangeSpecification.getExchangeSpecificParametersItem("dex");
+    String secretKey = exchangeSpecification.getSecretKey();
+    if ((owner != null || (secretKey != null && !secretKey.trim().isEmpty()))
+        && ((dex != null && !dex.isEmpty())
+            || !"manual".equals(((HyperliquidAccountService) accountService).getMarginType()))) {
+      try {
+        ((HyperliquidAccountService) accountService).validateAccountMode(owner);
+      } catch (IOException e) {
+        throw new ExchangeException("Could not validate Hyperliquid account mode at startup", e);
+      }
+    }
   }
 
   private static void concludeHostParams(ExchangeSpecification exchangeSpecification) {

@@ -739,6 +739,143 @@ public class HyperliquidAdapters {
                 .features(legacy.getFeatures()).mmr(legacy.getMmr()).build();
     }
 
+    /** Risk summary only: no cash is duplicated into the strategy's trading wallet. */
+    public static Wallet adaptTradingMmrWallet(BigDecimal mmr) {
+        return new Wallet.Builder().id("trading").name("trading")
+                .balances(Collections.emptyList())
+                .features(Collections.singleton(Wallet.WalletFeature.FUTURES_TRADING))
+                .mmr(mmr).build();
+    }
+
+    /** Adapt one complete owner-wide USDC risk snapshot; every mapping is request-local. */
+    public static List<Wallet> adaptUnifiedWallets(
+            Object spotState, Object spotMeta, String owner, String environment) throws IOException {
+        if (!(spotState instanceof Map<?, ?>) || !(spotMeta instanceof Map<?, ?>)
+                || owner == null || owner.trim().isEmpty()
+                || !("mainnet".equals(environment) || "testnet".equals(environment))) {
+            throw new IOException("Missing Hyperliquid unified account inputs");
+        }
+        Object tokens = ((Map<?, ?>) spotMeta).get("tokens");
+        Object balances = ((Map<?, ?>) spotState).get("balances");
+        Object availability = ((Map<?, ?>) spotState).get("tokenToAvailableAfterMaintenance");
+        if (!(tokens instanceof List<?>) || !(balances instanceof List<?>)
+                || !(availability instanceof List<?>)) {
+            throw new IOException("Missing Hyperliquid unified token, balance or availability list");
+        }
+        Map<Integer, String> tokenNames = new HashMap<>();
+        Set<String> names = new HashSet<>();
+        Integer usdcToken = null;
+        for (Object token : (List<?>) tokens) {
+            if (!(token instanceof Map<?, ?>)) {
+                throw new IOException("Malformed Hyperliquid unified token metadata");
+            }
+            Map<?, ?> fields = (Map<?, ?>) token;
+            int index = unifiedTokenIndex(fields.get("index"));
+            Object name = fields.get("name");
+            if (!(name instanceof String) || !((String) name).matches("[^\\s:/]+")
+                    || tokenNames.putIfAbsent(index, (String) name) != null
+                    || !names.add((String) name)) {
+                throw new IOException("Malformed or duplicate Hyperliquid unified token identity");
+            }
+            if ("USDC".equals(name)) {
+                usdcToken = index;
+            }
+        }
+        if (usdcToken == null) {
+            throw new IOException("Unsupported Hyperliquid unified risk input: missing USDC metadata");
+        }
+        Map<Integer, BigDecimal> availableByToken = new HashMap<>();
+        boolean empty = true;
+        for (Object tuple : (List<?>) availability) {
+            if (!(tuple instanceof List<?>) || ((List<?>) tuple).size() != 2) {
+                throw new IOException("Malformed Hyperliquid maintenance availability tuple");
+            }
+            List<?> pair = (List<?>) tuple;
+            int index = unifiedTokenIndex(pair.get(0));
+            BigDecimal amount = unifiedDecimal(pair.get(1));
+            if (!tokenNames.containsKey(index) || availableByToken.putIfAbsent(index, amount) != null) {
+                throw new IOException("Unknown or duplicate Hyperliquid availability token");
+            }
+            empty &= amount.signum() == 0;
+        }
+        Set<Integer> balanceTokens = new HashSet<>();
+        List<Wallet> wallets = new ArrayList<>();
+        BigDecimal usdcTotal = null;
+        for (Object balance : (List<?>) balances) {
+            if (!(balance instanceof Map<?, ?>)) {
+                throw new IOException("Malformed Hyperliquid unified cash balance");
+            }
+            Map<?, ?> fields = (Map<?, ?>) balance;
+            int index = unifiedTokenIndex(fields.get("token"));
+            String name = tokenNames.get(index);
+            if (name == null || !name.equals(fields.get("coin")) || !balanceTokens.add(index)) {
+                throw new IOException("Unknown, mismatched or duplicate Hyperliquid balance token");
+            }
+            BigDecimal total = unifiedDecimal(fields.get("total"));
+            BigDecimal hold = unifiedDecimal(fields.get("hold"));
+            if (hold.signum() < 0) {
+                throw new IOException("Negative Hyperliquid unified balance hold");
+            }
+            empty &= total.signum() == 0 && hold.signum() == 0;
+            if (index == usdcToken) {
+                usdcTotal = total;
+            }
+            String id = "hyperliquid:" + environment + ":" + owner.toLowerCase(Locale.ROOT)
+                    + ":unified:" + index;
+            Balance cash = new Balance(Currency.getInstance(name), total,
+                    total.subtract(hold).max(BigDecimal.ZERO), hold);
+            wallets.add(new Wallet.Builder().id(id).name(id)
+                    .balances(Collections.singletonList(cash)).build());
+        }
+        if (!balanceTokens.containsAll(availableByToken.keySet())) {
+            throw new IOException("Hyperliquid maintenance availability has no matching balance");
+        }
+        BigDecimal mmr;
+        BigDecimal usdcAvailable = availableByToken.get(usdcToken);
+        if (usdcTotal != null && usdcAvailable == null) {
+            throw new IOException("Missing Hyperliquid USDC maintenance availability");
+        }
+        if (usdcTotal != null && usdcTotal.signum() > 0) {
+            if (usdcAvailable.signum() < 0 || usdcAvailable.compareTo(usdcTotal) > 0) {
+                throw new IOException("Invalid Hyperliquid USDC maintenance availability range");
+            }
+            mmr = usdcTotal.subtract(usdcAvailable)
+                    .divide(usdcTotal, 8, java.math.RoundingMode.HALF_UP);
+        } else if (empty) {
+            mmr = BigDecimal.ZERO.setScale(8);
+        } else {
+            throw new IOException("Unsupported Hyperliquid unified risk: missing or nonpositive USDC total");
+        }
+        wallets.add(adaptTradingMmrWallet(mmr));
+        return wallets;
+    }
+
+    private static int unifiedTokenIndex(Object value) throws IOException {
+        if (!(value instanceof Number)) {
+            throw new IOException("Hyperliquid token index must be numeric");
+        }
+        try {
+            int index = new BigDecimal(value.toString()).intValueExact();
+            if (index < 0) {
+                throw new IOException("Negative Hyperliquid token index");
+            }
+            return index;
+        } catch (NumberFormatException | ArithmeticException invalid) {
+            throw new IOException("Invalid Hyperliquid token index", invalid);
+        }
+    }
+
+    private static BigDecimal unifiedDecimal(Object value) throws IOException {
+        if (!(value instanceof String)) {
+            throw new IOException("Hyperliquid unified amounts must be decimal strings");
+        }
+        try {
+            return new BigDecimal((String) value);
+        } catch (NumberFormatException invalid) {
+            throw new IOException("Invalid Hyperliquid unified decimal", invalid);
+        }
+    }
+
     /** Namespace-safe position snapshots; unknown instruments inside this namespace fail closed. */
     public static Collection<OpenPosition> adaptOpenPositions(
             HyperliquidClearinghouseState state, HyperliquidMetadataLoader metadataLoader)

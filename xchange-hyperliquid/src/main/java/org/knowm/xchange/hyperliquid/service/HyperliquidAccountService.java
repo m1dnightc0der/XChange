@@ -8,6 +8,8 @@ import org.knowm.xchange.hyperliquid.dto.account.HyperliquidClearinghouseState;
 import org.knowm.xchange.service.account.AccountService;
 
 import java.io.IOException;
+import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
 import org.knowm.xchange.currency.Currency;
 import java.util.Date;
@@ -51,6 +53,9 @@ public class HyperliquidAccountService extends HyperliquidAccountServiceRaw impl
      * @throws IOException if an I/O error occurs
      */
     public AccountInfo getAccountInfo(String walletAddress) throws IOException {
+        if ("unified".equals(getMarginType())) {
+            return getUnifiedAccountInfo(walletAddress);
+        }
         HyperliquidClearinghouseState state = getClearinghouseState(walletAddress);
         Currency collateral = metadataLoader.getCollateralCurrency();
         String walletId = "hyperliquid:" + walletAddress.toLowerCase(Locale.ROOT) + ":perp:"
@@ -65,6 +70,19 @@ public class HyperliquidAccountService extends HyperliquidAccountServiceRaw impl
             throw new IOException("Malformed Hyperliquid account balance response", exception);
         }
         Date timestamp = state.getTime() != null ? new Date(state.getTime()) : new Date();
-        return new AccountInfo(timestamp, wallet);
+        return new AccountInfo(timestamp, wallet,
+                HyperliquidAdapters.adaptTradingMmrWallet(wallet.getMmr()));
+    }
+
+    private AccountInfo getUnifiedAccountInfo(String owner) throws IOException {
+        Object spotState = getSpotClearinghouseState(owner);
+        Object spotMeta = hyperliquidInfo.queryPublic("application/json",
+                Collections.singletonMap("type", "spotMeta"));
+        String environment = Boolean.TRUE.equals(exchange.getExchangeSpecification()
+                .getExchangeSpecificParametersItem(HyperliquidExchange.USE_SANDBOX))
+                ? "testnet" : "mainnet";
+        List<Wallet> wallets = HyperliquidAdapters.adaptUnifiedWallets(
+                spotState, spotMeta, owner, environment);
+        return new AccountInfo(new Date(), wallets.toArray(new Wallet[0]));
     }
 }

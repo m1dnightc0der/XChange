@@ -171,20 +171,7 @@ public class HyperliquidTradeService extends HyperliquidTradeServiceRaw implemen
 
         }
 
-        Object queryId = oid instanceof org.knowm.xchange.hyperliquid.dto.Cloid
-                ? ((org.knowm.xchange.hyperliquid.dto.Cloid) oid).toRaw() : oid;
-        org.knowm.xchange.hyperliquid.dto.trade.OrderResponse current = getOrderByOidRaw(queryId);
-        if (current == null || !current.isOrderFound() || current.getOrderDetails() == null) {
-            throw new IOException("Cannot modify an unresolved Hyperliquid order");
-        }
-        org.knowm.xchange.hyperliquid.dto.trade.Order owned = current.getOrderDetails();
-        if (!coin.equals(metadataLoader.getWireCoin(owned.getCoin()))
-                || (queryId instanceof Long && !queryId.toString().equals(owned.getOid()))
-                || (!(queryId instanceof Long) && !Objects.equals(queryId, owned.getCloid()))) {
-            throw new IOException("Hyperliquid order modification identity mismatch");
-        }
-
-        // Modify only the verified instrument; never move a foreign order into this namespace.
+        // Submit the caller-supplied instrument and identity; propagate the exchange response.
         PlaceOrderResponse rawResponse = modifyOrderRaw(
                 oid,
                 coin,
@@ -241,36 +228,8 @@ public class HyperliquidTradeService extends HyperliquidTradeServiceRaw implemen
 
     @Override
     public boolean cancelOrder(String orderId) throws IOException {
-        if (orderId == null || orderId.isEmpty()) {
-            throw new IllegalArgumentException("Order ID is required for cancellation");
-        }
-        Object queryId = orderId.matches("\\d+") ? Long.valueOf(orderId)
-                : HyperliquidAdapters.adaptUserReferenceToCoid(orderId).toRaw();
-        org.knowm.xchange.hyperliquid.dto.trade.OrderResponse response = getOrderByOidRaw(queryId);
-        if (response == null) {
-            throw new IOException("Missing Hyperliquid order status response");
-        }
-        if ("unknownOid".equals(response.getStatus())) {
-            return false;
-        }
-        org.knowm.xchange.hyperliquid.dto.trade.Order owned = response.getOrderDetails();
-        if (!response.isOrderFound() || owned == null
-                || response.getOrderStatus() == null || response.getOrderStatus().trim().isEmpty()) {
-            throw new IOException("Invalid Hyperliquid order status response");
-        }
-        // Resolve ownership before a nonce or signature is produced. OIDs alone are not a scope.
-        String wireCoin = metadataLoader.getWireCoin(owned.getCoin());
-        if (queryId instanceof Long && !orderId.equals(owned.getOid())) {
-            throw new IOException("Hyperliquid order status ID mismatch");
-        }
-        if (!(queryId instanceof Long) && !Objects.equals(queryId, owned.getCloid())) {
-            throw new IOException("Hyperliquid order status client ID mismatch");
-        }
-        return cancelOrder(orderId, wireCoin);
-    }
-
-    private boolean cancelOrder(String orderId, String symbol) throws IOException {
-        return cancelOrder(orderId, symbol, false);
+        throw new NotAvailableFromExchangeException(
+                "Hyperliquid cancellation requires instrument-bearing CancelOrderParams");
     }
 
     private boolean cancelOrder(String orderId, String symbol, boolean fast) throws IOException {
@@ -348,37 +307,13 @@ public class HyperliquidTradeService extends HyperliquidTradeServiceRaw implemen
         }
 
         String id = ((CancelOrderByIdParams) params).getOrderId();
+        if (id == null || id.isEmpty()) {
+            throw new IllegalArgumentException("Order ID is required for cancellation");
+        }
         String instrumentId = HyperliquidAdapters.adaptInstrumentToCoin(
                 ((CancelOrderByInstrument) params).getInstrument(), metadataLoader);
         boolean fast = params instanceof HyperliquidTradeParams.HyperliquidCancelOrderParams
                 && ((HyperliquidTradeParams.HyperliquidCancelOrderParams) params).isFast();
-
-        // Native parameterized cancellation retains its no-lookup path. Builder OIDs and
-        // Cloids must resolve to the requested selected instrument before signing.
-        if (!metadataLoader.getDex().isEmpty()) {
-            if (id == null || id.isEmpty()) {
-                throw new IllegalArgumentException("Order ID is required for cancellation");
-            }
-            Object queryId = id.matches("\\d+") ? Long.valueOf(id)
-                    : HyperliquidAdapters.adaptUserReferenceToCoid(id).toRaw();
-            org.knowm.xchange.hyperliquid.dto.trade.OrderResponse response = getOrderByOidRaw(queryId);
-            if (response == null) {
-                throw new IOException("Missing Hyperliquid order status response");
-            }
-            if ("unknownOid".equals(response.getStatus())) {
-                return false;
-            }
-            if (!response.isOrderFound() || response.getOrderDetails() == null
-                    || response.getOrderStatus() == null || response.getOrderStatus().trim().isEmpty()) {
-                throw new IOException("Invalid Hyperliquid order status response");
-            }
-            org.knowm.xchange.hyperliquid.dto.trade.Order owned = response.getOrderDetails();
-            if (!instrumentId.equals(owned.getCoin())
-                    || (queryId instanceof Long ? !queryId.toString().equals(owned.getOid())
-                    : !Objects.equals(queryId, owned.getCloid()))) {
-                throw new IOException("Hyperliquid order cancellation identity mismatch");
-            }
-        }
 
         return cancelOrder(id, instrumentId, fast);
     }

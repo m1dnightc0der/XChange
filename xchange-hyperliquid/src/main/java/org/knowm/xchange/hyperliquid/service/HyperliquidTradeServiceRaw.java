@@ -255,21 +255,6 @@ public class HyperliquidTradeServiceRaw extends HyperliquidBaseService {
             String name, boolean isBuy, BigDecimal sz, BigDecimal limitPx,
             Map<String, Object> orderType, boolean reduceOnly,
             Cloid cloid, Map<String, Object> builder) throws IOException {
-        if (!metadataLoader.getDex().isEmpty()) {
-            Object vault = exchange.getExchangeSpecification().getExchangeSpecificParametersItem("vault");
-            Object owner = vault != null ? vault
-                    : exchange.getExchangeSpecification().getExchangeSpecificParametersItem("wallet");
-            if (!(owner instanceof String) || ((String) owner).isEmpty()) {
-                throw new IllegalStateException("Wallet address not configured");
-            }
-            Map<String, Object> modeRequest = new LinkedHashMap<>();
-            modeRequest.put("type", "userAbstraction");
-            modeRequest.put("user", owner);
-            if (!"disabled".equals(hyperliquidInfo.queryPublic("application/json", modeRequest))) {
-                throw new IOException("Unsupported or unresolved Hyperliquid account abstraction; "
-                        + "builder order placement is disabled");
-            }
-        }
         // Use HyperliquidAdapters for common order placement logic
         Map<String, Object> orderWire = org.knowm.xchange.hyperliquid.HyperliquidAdapters.createOrderWire(
                 getAssetIndex(name),
@@ -348,22 +333,6 @@ public class HyperliquidTradeServiceRaw extends HyperliquidBaseService {
             Map<String, Object> orderType,
             boolean reduceOnly,
             Cloid cloid) throws IOException {
-        if (!metadataLoader.getDex().isEmpty()) {
-            Object vault = exchange.getExchangeSpecification().getExchangeSpecificParametersItem("vault");
-            Object owner = vault != null ? vault
-                    : exchange.getExchangeSpecification().getExchangeSpecificParametersItem("wallet");
-            if (!(owner instanceof String) || ((String) owner).isEmpty()) {
-                throw new IllegalStateException("Wallet address not configured");
-            }
-            Map<String, Object> modeRequest = new LinkedHashMap<>();
-            modeRequest.put("type", "userAbstraction");
-            modeRequest.put("user", owner);
-            if (!"disabled".equals(hyperliquidInfo.queryPublic("application/json", modeRequest))) {
-                throw new IOException("Unsupported or unresolved Hyperliquid account abstraction; "
-                        + "builder order modification is disabled");
-            }
-        }
-
         Map<String, Object> action = createModifyAction(
                 orderId, getAssetIndex(name), isBuy, sz, limitPx, orderType, reduceOnly, cloid,
                 metadataLoader.getSzDecimals(name));

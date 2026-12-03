@@ -9,6 +9,7 @@ import io.reactivex.rxjava3.core.Completable;
 import org.knowm.xchange.ExchangeSpecification;
 import org.knowm.xchange.exceptions.NotYetImplementedForExchangeException;
 import org.knowm.xchange.hyperliquid.HyperliquidExchange;
+import org.knowm.xchange.hyperliquid.service.HyperliquidBaseService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -70,7 +71,8 @@ public class HyperliquidStreamingExchange extends HyperliquidExchange implements
           streamingService,
           hyperliquidAuth,
           metadataLoader,
-          hyperliquidInfo
+          hyperliquidInfo,
+          ((HyperliquidBaseService) getAccountService()).getMarginType()
       );
     }
   }
@@ -144,8 +146,6 @@ public class HyperliquidStreamingExchange extends HyperliquidExchange implements
   @Override
   public ExchangeSpecification getDefaultExchangeSpecification() {
     ExchangeSpecification spec = super.getDefaultExchangeSpecification();
-    // Override WebSocket-specific settings
-    spec.setSslUri(WS_MAINNET_URI);
     spec.setExchangeDescription("Hyperliquid Streaming API");
     return spec;
   }

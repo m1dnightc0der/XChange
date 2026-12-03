@@ -35,7 +35,6 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.util.Arrays;
 import java.util.Date;
-import java.util.LinkedHashMap;
 import java.util.Map;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -53,7 +52,6 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
 
     private final HyperliquidStreamingService service;
     private final HyperliquidAuth hyperliquidAuth;
-    private final HyperliquidInfo hyperliquidInfo;
     private final int responseTimeout;
     private final ObjectMapper mapper = StreamingObjectMapperHelper.getObjectMapper();
     // Keep every signed-request field without changing shared subscriptions or legacy placement.
@@ -100,10 +98,35 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
             org.knowm.xchange.hyperliquid.service.HyperliquidMetadataLoader metadataLoader,
             HyperliquidInfo hyperliquidInfo,
             int responseTimeout) {
+        this(service, hyperliquidAuth, metadataLoader, hyperliquidInfo, "manual", responseTimeout);
+    }
+
+    public HyperliquidStreamingTradeService(
+            HyperliquidStreamingService service,
+            HyperliquidAuth hyperliquidAuth,
+            org.knowm.xchange.hyperliquid.service.HyperliquidMetadataLoader metadataLoader,
+            HyperliquidInfo hyperliquidInfo,
+            String marginType) {
+        this(service, hyperliquidAuth, metadataLoader, hyperliquidInfo, marginType, 5000);
+    }
+
+    HyperliquidStreamingTradeService(
+            HyperliquidStreamingService service,
+            HyperliquidAuth hyperliquidAuth,
+            org.knowm.xchange.hyperliquid.service.HyperliquidMetadataLoader metadataLoader,
+            HyperliquidInfo hyperliquidInfo,
+            String marginType,
+            int responseTimeout) {
         this.service = service;
         this.hyperliquidAuth = hyperliquidAuth;
         this.metadataLoader = metadataLoader;
-        this.hyperliquidInfo = hyperliquidInfo;
+        if (metadataLoader != null) {
+            try {
+                metadataLoader.loadMetadata();
+            } catch (IOException e) {
+                throw new ExchangeException("Could not initialize Hyperliquid metadata", e);
+            }
+        }
         this.responseTimeout = responseTimeout;
     }
 
@@ -118,22 +141,6 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
     public String placeLimitOrder(LimitOrder limitOrder) throws Exception {
         // Convert XChange instrument to Hyperliquid coin symbol
         String coin = HyperliquidAdapters.adaptInstrumentToCoin(limitOrder.getInstrument(), metadataLoader);
-        if (!metadataLoader.getDex().isEmpty()) {
-            if (hyperliquidInfo == null) {
-                throw new IOException("Unresolved Hyperliquid account abstraction; builder order placement is disabled");
-            }
-            String owner = hyperliquidAuth.getVaultAddress() != null
-                    ? hyperliquidAuth.getVaultAddress() : hyperliquidAuth.getWalletAddress();
-            if (owner == null || owner.isEmpty()) {
-                throw new IOException("Wallet address not configured");
-            }
-            Map<String, Object> modeRequest = new LinkedHashMap<>();
-            modeRequest.put("type", "userAbstraction");
-            modeRequest.put("user", owner);
-            if (!"disabled".equals(hyperliquidInfo.queryPublic("application/json", modeRequest))) {
-                throw new IOException("Unsupported or unresolved Hyperliquid account abstraction; builder order placement is disabled");
-            }
-        }
 
         // Determine if buy or sell
         boolean isBuy = limitOrder.getType() == Order.OrderType.BID ||
@@ -259,22 +266,6 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
             Object orderId, String name, boolean isBuy, double sz, double limitPx,
             Map<String, Object> orderType, boolean reduceOnly, Cloid cloid, Long expiresAfter) {
         return postAction(() -> {
-            if (!metadataLoader.getDex().isEmpty()) {
-                if (hyperliquidInfo == null) {
-                    throw new IOException("Unresolved Hyperliquid account abstraction; builder order modification is disabled");
-                }
-                String owner = hyperliquidAuth.getVaultAddress() != null
-                        ? hyperliquidAuth.getVaultAddress() : hyperliquidAuth.getWalletAddress();
-                if (owner == null || owner.isEmpty()) {
-                    throw new IOException("Wallet address not configured");
-                }
-                Map<String, Object> modeRequest = new LinkedHashMap<>();
-                modeRequest.put("type", "userAbstraction");
-                modeRequest.put("user", owner);
-                if (!"disabled".equals(hyperliquidInfo.queryPublic("application/json", modeRequest))) {
-                    throw new IOException("Unsupported or unresolved Hyperliquid account abstraction; builder order modification is disabled");
-                }
-            }
             return HyperliquidTradeServiceRaw.createModifyAction(
                     orderId, getAssetIndex(name), isBuy, BigDecimal.valueOf(sz),
                     BigDecimal.valueOf(limitPx), orderType, reduceOnly, cloid,
@@ -291,69 +282,6 @@ public class HyperliquidStreamingTradeService implements StreamingTradeService {
                 return Observable.error(new NotConnectedException());
             }
             Map<String, Object> action = buildAction.call();
-            if (!metadataLoader.getDex().isEmpty()) {
-                // A selected asset alone does not establish ownership of the referenced order.
-                // Resolve against the owner-wide status endpoint before issuing any nonce.
-                if (hyperliquidInfo == null) {
-                    throw new IOException("Unresolved Hyperliquid builder order ownership");
-                }
-                String owner = hyperliquidAuth.getVaultAddress() != null
-                        ? hyperliquidAuth.getVaultAddress() : hyperliquidAuth.getWalletAddress();
-                if (owner == null || owner.isEmpty()) {
-                    throw new IOException("Wallet address not configured");
-                }
-                JsonNode wire = mapper.valueToTree(action);
-                String actionType = wire.path("type").asText();
-                JsonNode requestedId;
-                JsonNode requestedAsset;
-                if ("modify".equals(actionType)) {
-                    requestedId = wire.path("oid");
-                    requestedAsset = wire.path("order").path("a");
-                } else if ("cancel".equals(actionType) || "cancelByCloid".equals(actionType)) {
-                    boolean byCloid = "cancelByCloid".equals(actionType);
-                    JsonNode cancellation = wire.path("cancels").path(0);
-                    requestedId = cancellation.path(byCloid ? "cloid" : "o");
-                    requestedAsset = cancellation.path(byCloid ? "asset" : "a");
-                } else {
-                    throw new IOException("Unsupported Hyperliquid builder ownership action");
-                }
-                boolean byCloid = requestedId.isTextual() && requestedId.asText().startsWith("0x");
-                Object lookupId;
-                if (byCloid) {
-                    lookupId = Cloid.fromStr(requestedId.asText()).toRaw();
-                } else if ((requestedId.isIntegralNumber() && requestedId.canConvertToLong())
-                        || (requestedId.isTextual() && requestedId.asText().matches("\\d+"))) {
-                    long oid = Long.parseLong(requestedId.asText());
-                    if (oid < 0) {
-                        throw new IOException("Invalid Hyperliquid order identity");
-                    }
-                    lookupId = oid;
-                } else {
-                    throw new IOException("Invalid Hyperliquid order identity");
-                }
-                Map<String, Object> statusRequest = new LinkedHashMap<>();
-                statusRequest.put("type", "orderStatus");
-                statusRequest.put("user", owner);
-                statusRequest.put("oid", lookupId);
-                JsonNode status = mapper.valueToTree(
-                        hyperliquidInfo.queryPublic("application/json", statusRequest));
-                JsonNode ownedOrder = status.path("order").path("order");
-                JsonNode ownedId = ownedOrder.path("oid");
-                JsonNode ownedCoin = ownedOrder.path("coin");
-                if (!"order".equals(status.path("status").asText())
-                        || !ownedCoin.isTextual() || !ownedId.isIntegralNumber()
-                        || !ownedId.canConvertToLong() || ownedId.asLong() < 0
-                        || !requestedAsset.isIntegralNumber() || !requestedAsset.canConvertToInt()
-                        || (byCloid ? !lookupId.equals(ownedOrder.path("cloid").asText())
-                                : ((Long) lookupId).longValue() != ownedId.asLong())) {
-                    throw new IOException("Unresolved or mismatched Hyperliquid builder order ownership");
-                }
-                String ownedWireCoin = metadataLoader.getWireCoin(ownedCoin.asText());
-                if (!ownedWireCoin.equals(ownedCoin.asText())
-                        || metadataLoader.getAssetIndex(ownedWireCoin) != requestedAsset.asInt()) {
-                    throw new IOException("Hyperliquid builder order ownership identity mismatch");
-                }
-            }
             Map<String, Object> payload =
                     hyperliquidAuth.createSignedActionRequest(action, expiresAfter);
             Long id = requestIdFactory.createValue();
