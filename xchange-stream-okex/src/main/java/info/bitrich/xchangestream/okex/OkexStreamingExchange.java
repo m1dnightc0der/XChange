@@ -17,7 +17,7 @@ public class OkexStreamingExchange extends OkexExchange implements StreamingExch
   // Production URIs
   public static final String WS_PUBLIC_URI = "wss://ws.okx.com:443";
   public static final String WS_PUBLIC_PATH = "/ws/v5/public";
-  public static final String WS_PRIVATE_URI = "wss://ws.okx.com:8443";
+  public static final String WS_PRIVATE_URI = "wss://ws.okx.com:443";
   public static final String WS_PRIVATE_PATH = "/ws/v5/private";
   public static final String AWS_WS_PUBLIC_URI = "wss://wsaws.okx.com:8443";
 
