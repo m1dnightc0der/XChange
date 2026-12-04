@@ -163,9 +163,12 @@ public class HyperliquidMarketdataDemo {
             
             // 3. Raw CandleSnapshot API
             System.out.println("\n3. Raw CandleSnapshot API Call for ETH...");
-            org.knowm.xchange.hyperliquid.dto.marketdata.HyperliquidCandleSnapshot candleSnapshot = rawService.getHyperliquidCandleSnapshot("ETH", "1h", null, null);
+            long endTime = System.currentTimeMillis();
+            long startTime = endTime - java.util.concurrent.TimeUnit.DAYS.toMillis(1);
+            org.knowm.xchange.hyperliquid.dto.marketdata.HyperliquidCandleSnapshot candleSnapshot = rawService.getHyperliquidCandleSnapshot("ETH", "1h", startTime, endTime);
             if (candleSnapshot != null) {
-                System.out.printf("   Candle Snapshot status: %s%n", candleSnapshot.getStatus());
+                System.out.printf("   Candle Snapshot: %s%n",
+                    candleSnapshot.getCandles().isEmpty() ? "no candles returned" : "candles received");
                 if (candleSnapshot.getTimestamps() != null) {
                     System.out.printf("   Retrieved %d candles%n", candleSnapshot.getTimestamps().size());
                     
