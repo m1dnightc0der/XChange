@@ -1,162 +1,118 @@
 package org.knowm.xchange.hyperliquid.dto.marketdata;
 
-import com.fasterxml.jackson.annotation.JsonFormat;
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
-/**
- * DTO for Hyperliquid candleSnapshot API response
- * Returns candlestick/OHLCV data for a specific coin and interval
- */
+/** Wire response from Hyperliquid's candleSnapshot endpoint. */
 public class HyperliquidCandleSnapshot {
 
-    @JsonProperty("s")
-    private String status;
+  private final List<Candle> candles;
 
-    @JsonProperty("t")
-    private List<Long> timestamps;
+  /** Hyperliquid returns an array of row objects, not a column-oriented object. */
+  @JsonCreator(mode = JsonCreator.Mode.DELEGATING)
+  public HyperliquidCandleSnapshot(List<Candle> candles) {
+    this.candles = candles == null ? new ArrayList<>() : new ArrayList<>(candles);
+  }
 
-    @JsonProperty("o")
-    private List<BigDecimal> opens;
+  public HyperliquidCandleSnapshot() {
+    this(Collections.emptyList());
+  }
 
-    @JsonProperty("h")
-    private List<BigDecimal> highs;
+  public List<Long> getTimestamps() {
+    return candles.stream().map(Candle::getTimestamp).collect(java.util.stream.Collectors.toList());
+  }
 
-    @JsonProperty("l")
-    private List<BigDecimal> lows;
+  public List<BigDecimal> getOpens() {
+    return candles.stream().map(Candle::getOpen).collect(java.util.stream.Collectors.toList());
+  }
 
-    @JsonProperty("c")
-    private List<BigDecimal> closes;
+  public List<BigDecimal> getHighs() {
+    return candles.stream().map(Candle::getHigh).collect(java.util.stream.Collectors.toList());
+  }
 
-    @JsonProperty("v")
-    private List<BigDecimal> volumes;
+  public List<BigDecimal> getLows() {
+    return candles.stream().map(Candle::getLow).collect(java.util.stream.Collectors.toList());
+  }
 
-    public HyperliquidCandleSnapshot() {}
+  public List<BigDecimal> getCloses() {
+    return candles.stream().map(Candle::getClose).collect(java.util.stream.Collectors.toList());
+  }
 
-    public String getStatus() {
-        return status;
+  public List<BigDecimal> getVolumes() {
+    return candles.stream().map(Candle::getVolume).collect(java.util.stream.Collectors.toList());
+  }
+
+  public List<Candle> getCandles() {
+    return Collections.unmodifiableList(candles);
+  }
+
+  /** A single Hyperliquid candle row. */
+  @JsonIgnoreProperties(ignoreUnknown = true)
+  public static class Candle {
+    private final Long timestamp;
+    private final String symbol;
+    private final String interval;
+    private final BigDecimal open;
+    private final BigDecimal high;
+    private final BigDecimal low;
+    private final BigDecimal close;
+    private final BigDecimal volume;
+
+    @JsonCreator
+    public Candle(
+        @JsonProperty("t") Long timestamp,
+        @JsonProperty("s") String symbol,
+        @JsonProperty("i") String interval,
+        @JsonProperty("o") BigDecimal open,
+        @JsonProperty("h") BigDecimal high,
+        @JsonProperty("l") BigDecimal low,
+        @JsonProperty("c") BigDecimal close,
+        @JsonProperty("v") BigDecimal volume) {
+      this.timestamp = timestamp;
+      this.symbol = symbol;
+      this.interval = interval;
+      this.open = open;
+      this.high = high;
+      this.low = low;
+      this.close = close;
+      this.volume = volume;
     }
 
-    public void setStatus(String status) {
-        this.status = status;
+    public Long getTimestamp() {
+      return timestamp;
     }
 
-    public List<Long> getTimestamps() {
-        return timestamps;
+    public String getSymbol() {
+      return symbol;
     }
 
-    public void setTimestamps(List<Long> timestamps) {
-        this.timestamps = timestamps;
+    public String getInterval() {
+      return interval;
     }
 
-    public List<BigDecimal> getOpens() {
-        return opens;
+    public BigDecimal getOpen() {
+      return open;
     }
 
-    public void setOpens(List<BigDecimal> opens) {
-        this.opens = opens;
+    public BigDecimal getHigh() {
+      return high;
     }
 
-    public List<BigDecimal> getHighs() {
-        return highs;
+    public BigDecimal getLow() {
+      return low;
     }
 
-    public void setHighs(List<BigDecimal> highs) {
-        this.highs = highs;
+    public BigDecimal getClose() {
+      return close;
     }
 
-    public List<BigDecimal> getLows() {
-        return lows;
+    public BigDecimal getVolume() {
+      return volume;
     }
-
-    public void setLows(List<BigDecimal> lows) {
-        this.lows = lows;
-    }
-
-    public List<BigDecimal> getCloses() {
-        return closes;
-    }
-
-    public void setCloses(List<BigDecimal> closes) {
-        this.closes = closes;
-    }
-
-    public List<BigDecimal> getVolumes() {
-        return volumes;
-    }
-
-    public void setVolumes(List<BigDecimal> volumes) {
-        this.volumes = volumes;
-    }
-
-    /**
-     * Helper class to represent individual candle data
-     */
-    public static class Candle {
-        private final Long timestamp;
-        private final BigDecimal open;
-        private final BigDecimal high;
-        private final BigDecimal low;
-        private final BigDecimal close;
-        private final BigDecimal volume;
-
-        public Candle(Long timestamp, BigDecimal open, BigDecimal high, BigDecimal low, BigDecimal close, BigDecimal volume) {
-            this.timestamp = timestamp;
-            this.open = open;
-            this.high = high;
-            this.low = low;
-            this.close = close;
-            this.volume = volume;
-        }
-
-        public Long getTimestamp() {
-            return timestamp;
-        }
-
-        public BigDecimal getOpen() {
-            return open;
-        }
-
-        public BigDecimal getHigh() {
-            return high;
-        }
-
-        public BigDecimal getLow() {
-            return low;
-        }
-
-        public BigDecimal getClose() {
-            return close;
-        }
-
-        public BigDecimal getVolume() {
-            return volume;
-        }
-
-        @Override
-        public String toString() {
-            return "Candle{" +
-                    "timestamp=" + timestamp +
-                    ", open=" + open +
-                    ", high=" + high +
-                    ", low=" + low +
-                    ", close=" + close +
-                    ", volume=" + volume +
-                    '}';
-        }
-    }
-
-    @Override
-    public String toString() {
-        return "HyperliquidCandleSnapshot{" +
-                "status='" + status + '\'' +
-                ", timestamps=" + timestamps +
-                ", opens=" + opens +
-                ", highs=" + highs +
-                ", lows=" + lows +
-                ", closes=" + closes +
-                ", volumes=" + volumes +
-                '}';
-    }
+  }
 }

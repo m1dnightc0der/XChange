@@ -91,17 +91,18 @@ public class HyperliquidMarketDataServiceRaw extends HyperliquidBaseService {
      * Get candlestick data for a specific coin and interval
      */
     public HyperliquidCandleSnapshot getCandleSnapshot(String coin, String interval, Long startTime, Long endTime) throws IOException {
+        if (interval == null || interval.trim().isEmpty() || startTime == null || endTime == null || endTime <= startTime) {
+            throw new IllegalArgumentException("Hyperliquid candleSnapshot requires a valid interval and startTime < endTime");
+        }
         Map<String, Object> request = new HashMap<>();
         request.put("type", "candleSnapshot");
-        request.put("coin", metadataLoader.getWireCoin(coin));
-        request.put("interval", interval);
-        if (startTime != null) {
-            request.put("startTime", startTime);
-        }
-        if (endTime != null) {
-            request.put("endTime", endTime);
-        }
-        
+        Map<String, Object> req = new HashMap<>();
+        req.put("coin", metadataLoader.getWireCoin(coin));
+        req.put("interval", interval);
+        req.put("startTime", startTime);
+        req.put("endTime", endTime);
+        request.put("req", req);
+
         return hyperliquid.getCandleSnapshot("application/json", request);
     }
 }
