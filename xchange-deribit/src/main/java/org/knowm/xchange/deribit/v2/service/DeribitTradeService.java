@@ -281,6 +281,21 @@ public class DeribitTradeService extends DeribitTradeServiceRaw implements Trade
 
     org.knowm.xchange.deribit.v2.dto.trade.UserTrades userTrades = null;
 
+    if (params instanceof DeribitTradeHistoryParams
+        && ((DeribitTradeHistoryParams) params).isCompleteTimeWindow()) {
+      if (currency == null || instrumentName != null || startTime == null || endTime == null
+          || startTime.after(endTime)) {
+        throw new IOException("Complete Deribit history requires a currency and valid time window");
+      }
+      java.util.Map<String, org.knowm.xchange.deribit.v2.dto.trade.Trade> trades =
+          new java.util.LinkedHashMap<>();
+      collectCompleteHistory(currency, startTime.getTime(), endTime.getTime(), limit, includeOld,
+          trades, new int[] {0});
+      userTrades = new org.knowm.xchange.deribit.v2.dto.trade.UserTrades();
+      userTrades.setTrades(new ArrayList<>(trades.values()));
+      return DeribitAdapters.adaptUserTrades(userTrades);
+    }
+
     if (startTime != null && endTime != null) {
       if (instrumentName != null) {
         userTrades =
@@ -311,6 +326,26 @@ public class DeribitTradeService extends DeribitTradeServiceRaw implements Trade
     }
 
     return DeribitAdapters.adaptUserTrades(userTrades);
+  }
+
+  private void collectCompleteHistory(String currency, long start, long end, Integer limit,
+      Boolean includeOld, java.util.Map<String, org.knowm.xchange.deribit.v2.dto.trade.Trade> trades,
+      int[] requests) throws IOException {
+    if (++requests[0] > 128) throw new IOException("Deribit history request budget exhausted");
+    org.knowm.xchange.deribit.v2.dto.trade.UserTrades page = getUserTradesByCurrencyAndTime(
+        currency, null, new Date(start), new Date(end), limit, includeOld, "desc");
+    if (page == null || page.getTrades() == null) throw new IOException("Missing Deribit history page");
+    if (page.isHasMore()) {
+      if (start == end) throw new IOException("Deribit history exceeds page size at one timestamp");
+      long midpoint = start + (end - start) / 2;
+      collectCompleteHistory(currency, midpoint + 1, end, limit, includeOld, trades, requests);
+      collectCompleteHistory(currency, start, midpoint, limit, includeOld, trades, requests);
+      return;
+    }
+    for (org.knowm.xchange.deribit.v2.dto.trade.Trade trade : page.getTrades()) {
+      if (trade == null || trade.getTradeId() == null) throw new IOException("Missing Deribit trade ID");
+      trades.putIfAbsent(trade.getTradeId(), trade);
+    }
   }
 
   @Override

@@ -45,6 +45,15 @@ public class DeribitTradeHistoryParams
 
   /** optional */
   private Boolean includeOld;
+  private boolean completeTimeWindow;
+
+  public boolean isCompleteTimeWindow() {
+    return completeTimeWindow;
+  }
+
+  public void setCompleteTimeWindow(boolean completeTimeWindow) {
+    this.completeTimeWindow = completeTimeWindow;
+  }
 
   public DeribitTradeHistoryParams() {}
 

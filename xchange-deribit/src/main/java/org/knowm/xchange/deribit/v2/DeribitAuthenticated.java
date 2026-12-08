@@ -250,7 +250,7 @@ public interface DeribitAuthenticated {
    *     href="https://docs.deribit.com/#private-get_user_trades_by_currency_and_time">docs.deribit.com</a>
    */
   @GET
-  @Path("get_user_trades_by_currency")
+  @Path("get_user_trades_by_currency_and_time")
   DeribitResponse<UserTrades> getUserTradesByCurrencyAndTime(
       @QueryParam("currency") String currency,
       @QueryParam("kind") Kind kind,
