@@ -257,7 +257,7 @@ public interface DeribitAuthenticated {
       @QueryParam("start_timestamp") long startTimestamp,
       @QueryParam("end_timestamp") long endTimestamp,
       @QueryParam("count") Integer count,
-      @QueryParam("include_old") Boolean includeOld,
+      @QueryParam("historical") Boolean includeOld,
       @QueryParam("sorting") String sorting,
       @HeaderParam("Authorization") ParamsDigest auth)
       throws DeribitException, IOException;
@@ -308,7 +308,7 @@ public interface DeribitAuthenticated {
       @QueryParam("start_timestamp") long startTimestamp,
       @QueryParam("end_timestamp") long endTimestamp,
       @QueryParam("count") Integer count,
-      @QueryParam("include_old") Boolean includeOld,
+      @QueryParam("historical") Boolean includeOld,
       @QueryParam("sorting") String sorting,
       @HeaderParam("Authorization") ParamsDigest auth)
       throws DeribitException, IOException;
